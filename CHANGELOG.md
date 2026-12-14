@@ -19,6 +19,8 @@ shared behavior) holds at any compatible version pair. See
 
 ## [Unreleased]
 
+## [5.11.1] — 2026-12-14
+
 ### Added
 
 - **SonarCloud and CodeQL analysis are back**, now that the repository is public again:
@@ -28,6 +30,10 @@ shared behavior) holds at any compatible version pair. See
   again left to SonarCloud's cognitive-complexity check.
 
 ### Changed
+
+- **Builds with Rust 1.100's clippy.** `ExitCode` is now `#[must_use]` itself, so clippy's
+  `double_must_use` refused the attribute on `cli::run` and `cli::run_os`; it is removed.
+  Ignoring their result still warns, through the type, and the API is unchanged.
 
 - **The SLES 12 SP5 binary is built with cargo-libc 0.7.0** (was 0.5.0), the latest
   release. 0.6.0 refuses an option given twice on its command line, which aero1553 never
@@ -6871,7 +6877,8 @@ Both implementations ship from the same commit at v1.0.0.
 - The CHANGELOG starts here. Earlier history exists in `git log` but is
   not retroactively documented as separate entries.
 
-[Unreleased]: https://github.com/joey-huckabee/aero1553/compare/v5.11.0...HEAD
+[Unreleased]: https://github.com/joey-huckabee/aero1553/compare/v5.11.1...HEAD
+[5.11.1]: https://github.com/joey-huckabee/aero1553/compare/v5.11.0...v5.11.1
 [5.11.0]: https://github.com/joey-huckabee/aero1553/compare/v5.10.1...v5.11.0
 [5.10.1]: https://github.com/joey-huckabee/aero1553/compare/v5.10.0...v5.10.1
 [5.10.0]: https://github.com/joey-huckabee/aero1553/compare/v5.9.0...v5.10.0

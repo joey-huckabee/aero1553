@@ -458,7 +458,6 @@ fn is_non_utf8_stand_in(value: &str) -> bool {
 /// name a file with; every other value must be UTF-8 and is a usage error
 /// (exit `4`) when it is not. [`run`] is this function for arguments that are
 /// already `String`s.
-#[must_use]
 pub fn run_os(argv: Vec<OsString>) -> ExitCode {
     ExitCode::from(run_os_to_code(argv))
 }
@@ -479,7 +478,6 @@ pub fn run_os_to_code(argv: Vec<OsString>) -> u8 {
 /// `argv[0]` is the program name and is skipped, as in `std::env::args()`.
 /// The status is the L2-CLI-011 taxonomy (`0` success, `1` runtime, `2` no
 /// records, `3` sync loss, `4` usage, `5` config, `6` merge-incompatible).
-#[must_use]
 pub fn run(argv: Vec<String>) -> ExitCode {
     ExitCode::from(run_to_code(argv))
 }
