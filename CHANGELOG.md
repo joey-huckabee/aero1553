@@ -31,6 +31,10 @@ shared behavior) holds at any compatible version pair. See
 
 ### Changed
 
+- **Builds with Rust 1.100's clippy.** `ExitCode` is now `#[must_use]` itself, so clippy's
+  `double_must_use` refused the attribute on `cli::run` and `cli::run_os`; it is removed.
+  Ignoring their result still warns, through the type, and the API is unchanged.
+
 - **The SLES 12 SP5 binary is built with cargo-libc 0.7.0** (was 0.5.0), the latest
   release. 0.6.0 refuses an option given twice on its command line, which aero1553 never
   does; 0.7.0 changes how cargo-libc publishes and selects its prepared glibc providers
