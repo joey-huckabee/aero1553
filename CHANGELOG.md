@@ -19,6 +19,39 @@ shared behavior) holds at any compatible version pair. See
 
 ## [Unreleased]
 
+### Added
+
+- **Parquet output: `decode --format parquet -o FILE`** (`L1-OUT-005`, `L2-WRT-029`), also
+  `[output] format = "parquet"`. The file is the CSV in another encoding: the same 46
+  columns under the same names in the same order, the same rows in the same order, and each
+  cell the CSV's value, typed -- `RT` a 16-bit integer, the data, status, command and error
+  words 32-bit integers holding the 16-bit value (the CSV's hexadecimal read as a number),
+  `DELTA` a double at full precision, the rest text -- with a null exactly where the CSV's
+  cell is empty. Every option shapes it as it shapes the CSV, `--separate-errors` writes
+  `<stem>_errors.parquet`, and it is committed by the CSV's own rules (temp file,
+  `--no-clobber`, `.partial`, main before errors). Parquet is never written to standard
+  output: without `-o` it is a usage error (exit `4`). Snappy-compressed and
+  dictionary-encoded, in row groups of 65,536 records, so memory stays bounded whatever the
+  recording's size; with `--threads` above 0 each file's row groups are encoded on a thread
+  of their own while the next is decoded, and the file is byte-identical at every count. On
+  the golden 460,575-record recording it is 7.9 MB against the CSV's 71 MB.
+- **tablekit 0.8.0, with its Parquet writer** (`L3-RS-002`, `L3-RS-022`).
+  `third_party/tablekit` now vendors `tablekit-parquet` and `tablekit-profile` (with
+  tablekit's Impala type profile) beside the CSV crates; the CSV crates' code is unchanged
+  but for lint attributes and comments. Parquet sits behind a default `parquet` Cargo
+  feature, on in every release artifact: `--no-default-features` builds the CSV-only
+  decoder with exactly the dependencies 5.11 had. CI lints, tests, MSRV-checks and runs
+  `cargo deny` on both builds. `rust/deny.toml` allows the new tree's licences crate by
+  crate -- BSD for the Snappy and Zstandard codecs, Unicode-3.0 for `unicode-ident`, CC0
+  for `tiny-keccak` -- and skips the second `syn` (build time only), each with its reason.
+  A default build now compiles C (`zstd-sys`), so it needs a C compiler: GCC or Clang on
+  Linux, MSVC's on Windows.
+- **`python/tests/test_parquet.py`** reads every Parquet output back with PyArrow -- an
+  independent reader, not the parquet crate that wrote it -- and compares it with the CSV of
+  the same decode cell by cell: every conformance decode that writes a file (153 cases,
+  flags, configs and merges included) and every small golden recording under seven
+  options. `pyarrow` is a new development-only dependency for it.
+
 ## [5.11.1] — 2026-12-14
 
 ### Added

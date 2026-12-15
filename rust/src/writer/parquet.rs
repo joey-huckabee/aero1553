@@ -411,8 +411,9 @@ fn table_error(destination: &str, e: TableError) -> MieError {
 /// L2-WRT-023), and `<output>.partial` under `allow_partial` (L2-WRT-016). Parquet has no
 /// standard-output form: it is written to a file or not at all.
 ///
-/// Row groups are encoded on a thread of their own while the next is decoded, as
-/// [`write_parquet_threaded`] with [`super::default_threads`]; the file is the same either way.
+/// Row groups are encoded on a thread of their own while the next is decoded, with
+/// [`super::default_threads`] as the thread count (`0` encodes on this thread); the file is
+/// the same either way.
 ///
 /// # Errors
 ///

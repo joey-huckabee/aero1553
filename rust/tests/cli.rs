@@ -2990,7 +2990,7 @@ fn decode_format_parquet_without_output_is_a_usage_error() {
         std::ffi::OsStr::new("parquet"),
     ]);
     assert_eq!(exit_code(&out), 4);
-    assert!(out.stdout.is_empty(), "nothing on standard output");
+    assert_eq!(out.stdout, b"", "nothing on standard output");
     assert!(String::from_utf8_lossy(&out.stderr).contains("-o PATH"));
 
     let config = tmp.write("p.toml", b"[output]\nformat = \"parquet\"\n");
@@ -3001,7 +3001,7 @@ fn decode_format_parquet_without_output_is_a_usage_error() {
         input.as_os_str(),
     ]);
     assert_eq!(exit_code(&out), 4);
-    assert!(out.stdout.is_empty());
+    assert_eq!(out.stdout, b"");
 }
 
 /// `--separate-errors` writes the errored rows to `<stem>_errors.parquet`.

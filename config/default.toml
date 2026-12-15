@@ -278,12 +278,16 @@ exclude_subaddresses = []
 # ──────────────────────────────────────────────────────────────────────────
 # Output format settings.
 #
-# These settings control CSV output behavior. Future versions will add
-# support for Parquet (v4.0) and decoded data word CSVs (v3.0).
+# These settings control the output: its format, overwrite protection, row
+# order, timestamp rendering and threads.
 # ──────────────────────────────────────────────────────────────────────────
 
 # Output file format.
-# Options: csv (more formats in future versions)
+# Options: csv, parquet
+#   csv      the 46-column vendor CSV
+#   parquet  the same rows and columns, typed, in an Apache Parquet file:
+#            words as integers, DELTA as a double, an empty CSV cell as a
+#            null. Written to a file only (needs -o). L2-WRT-029.
 # Default: "csv"
 format = "csv"
 

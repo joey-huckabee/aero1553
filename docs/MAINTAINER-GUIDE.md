@@ -10,7 +10,7 @@ This guide is for **maintainers**. End-user CLI usage belongs in [`docs/USER-GUI
 
 ```
 aero1553/
-├── third_party/tablekit/   tablekit's CSV writer, vendored at a tag (see §2, "tablekit")
+├── third_party/tablekit/   tablekit's CSV and Parquet writers, vendored at a tag (see §2, "tablekit")
 ├── rust/                   Rust crate (edition 2024, MSRV 1.88)
 │   ├── Cargo.toml / Cargo.lock
 │   ├── .cargo/config.toml  cargo-llvm-cov coverage aliases (cov / cov-lcov / cov-ci)
@@ -89,13 +89,21 @@ cargo build
 cargo test
 ```
 
-### tablekit (the CSV writer, vendored)
+### tablekit (the CSV and Parquet writers, vendored)
 
-The CSV rows are written by `tablekit-csv`, the maintainer's own table writer shared by the
-FATMOPs tools (`L3-RS-002`). tablekit is private, so it is vendored in `third_party/tablekit`
-at a tablekit tag rather than fetched: a clone, a CI run and an offline bundle build without a
-credential for it. Only `tablekit` and `tablekit-csv` are kept, with a workspace manifest
+The CSV rows are written by `tablekit-csv`, and `--format parquet` by `tablekit-parquet`, both
+the maintainer's own table writer shared by the FATMOPs tools (`L3-RS-002`). tablekit is
+private, so it is vendored in `third_party/tablekit` at a tablekit tag rather than fetched: a
+clone, a CI run and an offline bundle build without a credential for it. Only the crates the
+two writers need are kept -- `tablekit`, `tablekit-csv`, `tablekit-parquet` and
+`tablekit-profile`, with the profile file its build script reads -- under a workspace manifest
 trimmed to them; `SHA256SUMS` there names the tag and commit and checks every file.
+
+Parquet sits behind the default `parquet` Cargo feature (`L3-RS-022`). `cargo build
+--no-default-features` is the CSV-only decoder; CI lints, tests, MSRV-checks and cargo-denies
+both builds. Parquet brings C code (`zstd-sys`), compiled by the `cc` crate: a C compiler is
+needed for a default build -- GCC or Clang on Linux, the MSVC Build Tools' `cl.exe` on Windows,
+which a Rust install on Windows has already.
 
 - **Never edit `third_party/tablekit`.** `scripts/repo-hygiene.sh` runs
   `python3 scripts/vendor-tablekit.py check`, which fails on any changed, missing or added
@@ -104,13 +112,16 @@ trimmed to them; `SHA256SUMS` there names the tag and commit and checks every fi
 
   ```bash
   python3 scripts/vendor-tablekit.py update ../tablekit v0.8.0
-  (cd rust && cargo update -p tablekit-csv -p tablekit) && (cd python/native && cargo update -w)
+  (cd rust && cargo update -p tablekit-csv -p tablekit -p tablekit-parquet) && (cd python/native && cargo update -w)
   ```
 
-  Bump the `version` of the two path dependencies in `rust/Cargo.toml` to the crates' own,
+  Bump the `version` of the three path dependencies in `rust/Cargo.toml` to the crates' own,
   then treat it as any change to the CSV path: the conformance suite byte-exact, the
   performance gates, and a `perf-baseline`-labelled pull request (the 256 MiB comparison
-  against the last release).
+  against the last release). A change to tablekit-parquet is proven by
+  `python/tests/test_parquet.py`, which reads every Parquet output back with PyArrow and
+  compares it with the CSV cell by cell. A new crate in the Parquet tree must pass
+  `rust/deny.toml`: its licence allowed crate by crate, with the reason.
 
 ### Python
 

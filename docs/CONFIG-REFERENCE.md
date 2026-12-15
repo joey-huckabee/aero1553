@@ -29,7 +29,7 @@ lookahead_records = 2            # sync look-ahead depth, [1, 32]
 # standard_tick_rate_hz = 1000000.0   # Standard counter Hz (unset = empty DELTA)
 
 [output]
-format             = "csv"       # csv (the only value currently supported)
+format             = "csv"       # csv | parquet
 no_clobber         = false       # true | false
 max_sort_group     = 65536       # 1..=1048576 (1 disables row reordering)
 output_time_format = "doy"       # doy | iso | dom (how TIME_STAMP is WRITTEN)
@@ -67,7 +67,7 @@ exclude_subaddresses = []        # array of integers in [0, 31]
 | `decode.detect_records` | int | `8` | `--detect-records` | L2-CFG-001, L2-DEC-015 |
 | `decode.lookahead_records` | int | `2` | `--lookahead-records` | L2-CFG-001, L2-SYN-026 |
 | `decode.standard_tick_rate_hz` | float | unset | `--standard-tick-rate-hz` | L2-CFG-011, L2-DEC-017 |
-| `output.format` | string | `"csv"` | `--format` | L2-CFG-001 |
+| `output.format` | string | `"csv"` | `--format` | L2-CFG-001, L2-WRT-029 |
 | `output.no_clobber` | bool | `false` | `--no-clobber` | L2-CFG-001, L2-WRT-017 |
 | `output.max_sort_group` | int | `65536` | `--max-sort-group` | L2-WRT-022, L1-OUT-003 |
 | `output.output_time_format` | string | `"doy"` | `--output-time-format` | L2-CFG-012, L2-WRT-025 |

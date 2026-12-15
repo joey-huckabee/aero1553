@@ -602,6 +602,60 @@ ssh rec7 'cat /data/rec.mie' | aero1553 decode - --mux-value R7 -o out.csv
 a merge of two or more inputs, since one label on every row would hide which
 recorder each row came from.
 
+### Parquet output
+
+`--format parquet` writes the decode as an [Apache Parquet](https://parquet.apache.org/) file
+instead of a CSV, for loading into Impala or Hive, pandas, PyArrow, DuckDB or Spark:
+
+```bash
+aero1553 decode rec.mie --format parquet -o rec.parquet
+```
+
+The file is the CSV in another encoding. It has the same 46 columns, with the same names in
+the same order, and the same rows in the same order; every option -- filters, merges,
+`--separate-errors` (which writes `rec_errors.parquet`), `--allow-partial`, `--no-clobber`,
+the `TIME_STAMP` rendering, `MUX` -- shapes it exactly as it shapes the CSV. What changes is
+that each column is typed:
+
+| Columns | Parquet type (Impala) | Holds |
+|---|---|---|
+| `RT` | `INT32`, 16-bit (`SMALLINT`) | the RT address, 0-31 |
+| `WD01`..`WD32`, `STAT`, `CMD`, `ERROR_CODE` | `INT32` (`INT`) | the 16-bit word as a number: `0x797E` is `31102`, where the CSV writes `797E` |
+| `DELTA` | `DOUBLE` | the full value; the CSV rounds it to six decimals |
+| everything else | `STRING` | the CSV's text |
+
+**A cell the CSV leaves empty is a null**, and no other cell is: absent data words, the
+`RT` / `MSG` / `STAT` / `CMD` of a spurious record, `ERROR` and `ERROR_CODE` on a clean
+record, an uncalibrated `DELTA`, and the vendor-empty `TERM_NAME` and gap columns.
+
+```python
+import pandas as pd
+
+# numpy_nullable keeps the integer columns integers, with <NA> for a null;
+# pandas' default turns an integer column with nulls into floats.
+df = pd.read_parquet("rec.parquet", dtype_backend="numpy_nullable")
+df[(df.RT == 15) & ((df.WD01 & 0x0400) != 0)]   # words are numbers: mask bits directly
+```
+
+It is much smaller than the CSV -- the 460,000-record golden recording is 71 MB as CSV and
+8 MB as Parquet, Snappy-compressed -- and is read without parsing. Writing it takes longer
+than writing the CSV: about 2.5x the CSV decode's time on that recording.
+
+Things to know:
+
+- **Give `-o`.** A Parquet file is read from its end, so it is never written to standard
+  output; `--format parquet` without `-o` is a usage error (exit `4`). Reading a recording
+  from standard input (`decode -`) works as usual.
+- **Memory** is bounded by a row group of 65,536 records (about 30 MB, twice that while one
+  group is encoded and the next decoded), whatever the recording's size.
+- **Threads.** With `--threads` above 0 (the default), each file's row groups are encoded on
+  a thread of their own while the next is decoded; `--threads 0` does it all on one. The
+  file is byte-identical either way.
+- **Older Impala.** Repeated values are dictionary-encoded, which very old readers (CDH 5's
+  Impala) may refuse; current Impala and Hive read it. The file is Parquet format 1.0.
+- **The vendor diff stays a CSV job.** Parquet is for analysis; compare against DDC's own
+  output with the CSV.
+
 ---
 
 ## 7. Reading the CSV
@@ -768,6 +822,8 @@ Both implementations produce byte-identical CSV, decode at broadly similar speed
 | **Python** | Constant — `O(1)` in the record count. Each row streams to the output through the standard-library `csv` module; nothing accumulates across records. | Bounded by disk, not RAM. |
 
 **Rule of thumb:** either CLI handles multi-GB recordings and **10M+ record** files without memory becoming a concern — the output is identical. Choose by ecosystem: the Rust CLI for a single self-contained binary, the Python CLI to stay inside a Python pipeline.
+
+**Parquet** (`--format parquet`) holds a row group of 65,536 records at a time, so its memory is bounded too, though larger than the CSV's: about 30 MB, or 60 MB while one row group is encoded and the next decoded. See [Parquet output](#parquet-output).
 
 **Threads.** `decode` renders CSV rows on worker threads — 2 by default (1 on a two-core machine, none on a single core) — while reading, ordering and writing stay on one thread, so **the output is byte-identical whatever the count**. That makes a large decode about 1.3x–1.5x faster than rendering on one thread. `--threads N` (or `[output] threads`, `0`–`16`) changes it: `0` turns the threads off, for instance on a shared host, and more than about 4 gains nothing. See [`CLI-REFERENCE.md`](CLI-REFERENCE.md) and [`CONFIG-REFERENCE.md`](CONFIG-REFERENCE.md#threads).
 
