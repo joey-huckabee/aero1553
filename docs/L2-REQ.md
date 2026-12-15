@@ -800,6 +800,25 @@ All three SHALL emit exactly six microsecond digits; L2-DEC-014 applies unchange
 **Rationale**: `MUX` came only from a file-name field, so a file named without one, and every standard-input decode, could not be labelled except by renaming a file. A fixed value fills that gap. It is refused on a merge because the column's purpose there is to tell recorders apart, which one value on every row would erase; a per-input value -- for a merge of streams (`ROADMAP.md`) -- can be added later without breaking this rule. Added as a reader method in Rust (`MieFileReader::with_mux_value`), not a `ReaderOptions` field, because a new field on that public struct would break code that builds it with a struct literal.
 **Verification Method**: Test (T)
 
+#### L2-WRT-029
+
+**Parent**: L1-OUT-005
+**Statement**: `decode` SHALL write Apache Parquet instead of CSV when `--format parquet` or `[output] format = "parquet"` selects it; `csv` SHALL remain the default. In particular:
+
+1. **Columns.** The file SHALL have the 46 columns of L2-WRT-001, with their names, in their order. Every column SHALL be optional (nullable). `RT` SHALL be `INT32` annotated `INTEGER(16, signed)` (Impala `SMALLINT`); `WD01`..`WD32`, `STAT`, `CMD` and `ERROR_CODE` SHALL be `INT32` annotated `INTEGER(32, signed)` (`INT`), holding the 16-bit word the CSV writes as four hexadecimal digits; `DELTA` SHALL be `DOUBLE`, holding the value the CSV rounds to six decimals; every other column SHALL be `BYTE_ARRAY` annotated `STRING`, holding the CSV's text.
+2. **Cells.** A cell SHALL be null exactly where the CSV's cell is empty -- an absent data word, the `RT` / `MSG` / `STAT` / `CMD` of a record without them, `ERROR` / `ERROR_CODE` on a clean record, a disabled `MUX`, an uncalibrated `DELTA`, and the vendor-empty `TERM_NAME`, `IM_GAP`, `RCV_GAP` and `XMT_GAP` on every row.
+3. **Rows.** The rows SHALL be the CSV's, in its order (L2-WRT-021): every filter, the merge and its DELTA scope, `MUX`, and the `TIME_STAMP` rendering (L2-WRT-025) SHALL apply exactly as they do to the CSV.
+4. **Error modes.** The inline mode SHALL write one file. `--separate-errors` SHALL write the clean rows to the destination and the errored and spurious rows to `<stem>_errors<suffix>`, which SHALL be committed only when it has a row, after the destination (L2-WRT-019).
+5. **Integrity.** The output SHALL be pre-flighted (L2-WRT-014, L2-WRT-017), written to a temporary file and committed only when the decode succeeds, without replacing an existing file under `--no-clobber` (L2-WRT-023), and committed as `<destination>.partial` under `--allow-partial` (L2-WRT-016). Every committed file, a `.partial` included, SHALL be a complete Parquet file, footer and all.
+6. **No standard output.** Parquet SHALL NOT be written to standard output: a decode that selects it without `-o` SHALL be a usage error (exit `4`), reported before any input is opened. Standard input (`decode -`) SHALL decode to a Parquet file as to a CSV.
+7. **Bounded memory.** Records SHALL be written in row groups of at most `PARQUET_ROW_GROUP_ROWS` (65,536) rows, so the memory a decode holds is bounded by a row group, not by the recording.
+8. **Threads.** The file SHALL be byte-identical at every `--threads` count (L2-WRT-027), `0` included.
+9. **Encoding.** Pages SHALL be Snappy-compressed and dictionary-encoded, in a Parquet format 1.0 file whose `created_by` names the tablekit-parquet version that wrote it.
+10. **Builds without Parquet.** In a build without Parquet support (L3-RS-022), `parquet` SHALL be refused -- a usage error (exit `4`) from `--format`, a config error (exit `5`) from the config file -- with a diagnostic saying the build has no Parquet support.
+
+**Rationale**: Clauses 1 to 3 are what make the Parquet file the CSV in another encoding (L1-OUT-005): with the names, order and rows pinned and "empty means null" the only mapping of an empty cell, a Parquet file can be checked against the CSV of the same decode cell by cell, which is exactly how `python/tests/test_parquet.py` verifies it over every conformance input and golden recording. The types are tablekit's Impala mapping (`third_party/tablekit/profiles`): Impala has no unsigned integers, so an unsigned 8-bit `RT` is a `SMALLINT` and a 16-bit word an `INT`. Storing a word as a number rather than its hexadecimal text is the reason for the format -- the reader no longer parses it -- and `DELTA` keeps the precision the CSV's text gives up. Clause 5 holds Parquet to every rule the CSV's destination keeps; a Parquet file is unreadable without its footer, so a `.partial` that lacked one would be worse than none. Clause 6 exists because a Parquet file is read from its end and is useless as a stream: there is no pipeline that consumes Parquet from a pipe, and binary data on a terminal is never what was meant. Clause 7 replaces the CSV's per-row streaming with the nearest columnar equivalent: 65,536 rows measured within a few percent of larger groups for size and speed at about a third of the memory of 131,072-row groups.
+**Verification Method**: Test (T)
+
 ---
 
 ## L2-CFG: Configuration
@@ -921,7 +940,7 @@ The table below pins the accepted TOML keys, their types, valid ranges, and unkn
 | `decode.detect_records` | int | `[1, 32]` (see L2-DEC-015); default `8` | reject out-of-range at load time |
 | `decode.lookahead_records` | int | `[1, 32]` (see L2-SYN-026); default `2` | reject out-of-range at load time |
 | `decode.standard_tick_rate_hz` | float (int coerced) | finite and `> 0` (see L2-DEC-017); unset = no calibration | reject non-finite/non-positive at load time |
-| `output.format` | string | `csv` is the only currently valid value | reject at load time |
+| `output.format` | string | `csv` (default) or `parquet` (L2-WRT-029); `parquet` only in a build with Parquet support | reject at load time |
 | `output.no_clobber` | bool | TOML boolean only (see L2-WRT-017) | reject non-bool |
 | `output.output_time_format` | string | one of `doy`/`iso`/`dom` (see L2-WRT-025); default `doy` | reject at load time |
 | `output.year` | int | `[1, 9999]` (see L2-WRT-026); unset = no year | reject out-of-range at load time |

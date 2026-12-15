@@ -544,14 +544,33 @@ fn require_positive_finite(hz: f64, written: &str, key: &str) -> Result<f64, Con
     Ok(hz)
 }
 
-/// `[output]`: output format (only `csv` today, L2-CFG-010), no-clobber, the
+/// The values `output.format` and `--format` accept: `csv`, and `parquet` in a build with the
+/// `parquet` feature (L2-WRT-029).
+pub(crate) const OUTPUT_FORMATS: &[&str] = if cfg!(feature = "parquet") {
+    &["csv", "parquet"]
+} else {
+    &["csv"]
+};
+
+/// The "valid:" list of an `output.format` / `--format` diagnostic. A build without Parquet
+/// says why `parquet` is missing, so the refusal is not read as a typo.
+pub(crate) fn output_formats_valid() -> String {
+    if cfg!(feature = "parquet") {
+        OUTPUT_FORMATS.join(", ")
+    } else {
+        "csv (this build has no Parquet support)".to_string()
+    }
+}
+
+/// `[output]`: output format (`csv`, or `parquet`, L2-WRT-029), no-clobber, the
 /// canonical-order run cap (L2-WRT-022) and the rendering threads (L2-WRT-027).
 fn apply_output_section(toml: &TomlDoc, cfg: &mut DecoderConfig) -> Result<(), ConfigError> {
     if let Some(fmt) = toml.get_string("output", "format")? {
-        if fmt != "csv" {
+        if !OUTPUT_FORMATS.contains(&fmt) {
             return Err(ConfigError(format!(
-                "Invalid output.format: {}. Valid: csv",
-                quote(fmt)
+                "Invalid output.format: {}. Valid: {}",
+                quote(fmt),
+                output_formats_valid()
             )));
         }
         cfg.output_format = fmt.to_string();

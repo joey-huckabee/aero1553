@@ -187,7 +187,7 @@ class DecoderConfig:
         strict: If True, raise on invalid records instead of skipping.
         error_mode: How errored messages appear in output.
         filters: Message filtering configuration.
-        output_format: Output format name (currently only ``csv``).
+        output_format: Output format name: ``csv`` or ``parquet`` (the CLI's ``--format``).
         no_clobber: L2-WRT-017. Refuse to overwrite an existing
             destination. Defaults to False (overwrite permitted).
     """

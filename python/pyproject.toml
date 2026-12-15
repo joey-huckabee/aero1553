@@ -30,6 +30,10 @@ dev = [
     # against them. The package itself never imports either.
     "numpy>=1.26",
     "pandas>=2.2",
+    # Development only: the independent reader the Parquet output is checked
+    # with (tests/test_parquet.py, L2-WRT-029). The Rust writer is the parquet
+    # crate; PyArrow is Apache Arrow's C++ reader, a different implementation.
+    "pyarrow>=18",
 ]
 
 # The package is pure Python plus one compiled module, `aero1553._native`,

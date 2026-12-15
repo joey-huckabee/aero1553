@@ -1,10 +1,12 @@
 # cargo-deny configuration — supply-chain gate for the crate's dependency tree.
 # Run: `cargo deny check` (from rust/). Docs: https://embarkstudios.github.io/cargo-deny/
 #
-# The crate's one dependency is tablekit's CSV writer, vendored in
-# third_party/tablekit, which brings itoa and zmij from crates.io. This gate fails
-# when a dependency arrives carrying a RustSec advisory, an incompatible license,
-# or a source other than crates.io and that path.
+# The crate's dependencies are tablekit's, vendored in third_party/tablekit: its
+# CSV writer, which brings itoa and zmij from crates.io, and -- behind the default
+# `parquet` feature -- its Parquet writer, which brings the `parquet` crate and its
+# codecs. This gate fails when a dependency arrives carrying a RustSec advisory, an
+# incompatible license, or a source other than crates.io and that path. CI runs it
+# on both builds, with and without `parquet` (L3-RS-022).
 
 [advisories]
 version = 2
@@ -20,9 +22,25 @@ version = 2
 # review. "MIT" stays allowed so the common "MIT OR Apache-2.0" crate is not
 # refused on license alone; cargo-deny only warns about an unused entry.
 allow = ["MIT", "Apache-2.0"]
-# The crate itself grants no licence (rust/Cargo.toml). Allowed for this crate
-# only, so a dependency declaring the same is still refused.
-exceptions = [{ crate = "aero1553", allow = ["LicenseRef-Proprietary"] }]
+# Each exception is one crate and the licence it needs, so the next crate under
+# the same licence is still refused until it is reviewed too.
+exceptions = [
+    # The crate itself grants no licence (rust/Cargo.toml).
+    { crate = "aero1553", allow = ["LicenseRef-Proprietary"] },
+    # The Parquet writer's codecs (parquet's `snap` and `zstd` features, chosen by
+    # tablekit): Snappy and Zstandard, both permissive BSD licences; zstd-sys
+    # compiles Meta's C library, BSD-3-Clause, whose bundled xxHash is BSD-2-Clause.
+    { crate = "snap", allow = ["BSD-3-Clause"] },
+    { crate = "zstd", allow = ["BSD-3-Clause"] },
+    { crate = "zstd-safe", allow = ["BSD-3-Clause"] },
+    { crate = "zstd-sys", allow = ["BSD-3-Clause", "BSD-2-Clause"] },
+    # The Unicode data tables in unicode-ident, which every proc-macro parser
+    # (syn) reads; reached through serde_derive and zerocopy-derive, at build time.
+    { crate = "unicode-ident", allow = ["Unicode-3.0"] },
+    # Public-domain dedication; const-random's compile-time hash, reached through
+    # parquet's ahash on targets without OS randomness at build time.
+    { crate = "tiny-keccak", allow = ["CC0-1.0"] },
+]
 
 # tablekit (vendored in third_party/tablekit) is the maintainer's own private
 # library: its crates are unpublished (`publish = false`) and declare no licence
@@ -36,10 +54,15 @@ ignore = true
 # vendored) workspace; a path dependency of an unpublished crate is not a wildcard
 # from a registry.
 allow-wildcard-paths = true
-# No duplicate versions of a crate (none today) and no wildcard ("*") version
-# requirements — both keep the dependency surface predictable.
+# No duplicate versions of a crate and no wildcard ("*") version requirements --
+# both keep the dependency surface predictable.
 multiple-versions = "deny"
 wildcards = "deny"
+# The one duplicate: two major versions of the proc-macro parser, both used only
+# at build time. syn 3 comes through serde_derive (tablekit-profile's TOML), syn 2
+# through zerocopy-derive (parquet's ahash and half), which has not moved to 3.
+# Nothing of either reaches the binary. Drop this when zerocopy-derive takes syn 3.
+skip = [{ crate = "syn@2.0.119", reason = "zerocopy-derive (via parquet) still depends on syn 2; build-time only" }]
 
 [sources]
 # Dependencies must come from crates.io. A git or alternative-registry source

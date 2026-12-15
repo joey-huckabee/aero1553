@@ -2903,3 +2903,131 @@ fn data_after_a_terminator_in_the_short_tail_is_reported() {
     let out = run_with_stdin(["decode", "-"], &padded);
     assert!(!String::from_utf8_lossy(&out.stderr).contains(AFTER_TERMINATOR));
 }
+
+// ── Parquet output (L2-WRT-029) ──────────────────────────────────────
+
+/// A Parquet file: the magic at both ends, which a reader checks first.
+#[cfg(feature = "parquet")]
+fn is_parquet(bytes: &[u8]) -> bool {
+    bytes.len() > 8 && bytes.starts_with(b"PAR1") && bytes.ends_with(b"PAR1")
+}
+
+/// `--format parquet -o` writes a Parquet file, from a file or from standard
+/// input, and the config file's `output.format` selects it too.
+/// Requirements: L1-OUT-005, L2-WRT-029, L2-CLI-023
+#[cfg(feature = "parquet")]
+#[test]
+fn decode_format_parquet_writes_a_parquet_file() {
+    let tmp = TempDir::new();
+    let input = tmp.write("rec.mie", &one_valid_record());
+    let output = tmp.path().join("out.parquet");
+    let out = run([
+        std::ffi::OsStr::new("decode"),
+        input.as_os_str(),
+        std::ffi::OsStr::new("--format"),
+        std::ffi::OsStr::new("parquet"),
+        std::ffi::OsStr::new("-o"),
+        output.as_os_str(),
+    ]);
+    assert_eq!(exit_code(&out), 0);
+    assert!(is_parquet(&std::fs::read(&output).unwrap()));
+
+    // Standard input decodes to a Parquet file as to a CSV.
+    let from_stdin = tmp.path().join("stdin.parquet");
+    let mut child = Command::new(BIN)
+        .args([
+            std::ffi::OsStr::new("decode"),
+            std::ffi::OsStr::new("-"),
+            std::ffi::OsStr::new("--format=parquet"),
+            std::ffi::OsStr::new("-o"),
+            from_stdin.as_os_str(),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&one_valid_record())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(
+        std::fs::read(&from_stdin).unwrap(),
+        std::fs::read(&output).unwrap()
+    );
+
+    // The config file's key selects it as well.
+    let config = tmp.write("p.toml", b"[output]\nformat = \"parquet\"\n");
+    let from_config = tmp.path().join("config.parquet");
+    let out = run([
+        std::ffi::OsStr::new("--config"),
+        config.as_os_str(),
+        std::ffi::OsStr::new("decode"),
+        input.as_os_str(),
+        std::ffi::OsStr::new("-o"),
+        from_config.as_os_str(),
+    ]);
+    assert_eq!(exit_code(&out), 0);
+    assert_eq!(
+        std::fs::read(&from_config).unwrap(),
+        std::fs::read(&output).unwrap()
+    );
+}
+
+/// Parquet is never written to standard output: without `-o` the run is a
+/// usage error, from the flag or from the config file, and writes nothing.
+/// Requirements: L2-WRT-029, L1-EXIT-007
+#[cfg(feature = "parquet")]
+#[test]
+fn decode_format_parquet_without_output_is_a_usage_error() {
+    let tmp = TempDir::new();
+    let input = tmp.write("rec.mie", &one_valid_record());
+    let out = run([
+        std::ffi::OsStr::new("decode"),
+        input.as_os_str(),
+        std::ffi::OsStr::new("--format"),
+        std::ffi::OsStr::new("parquet"),
+    ]);
+    assert_eq!(exit_code(&out), 4);
+    assert!(out.stdout.is_empty(), "nothing on standard output");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("-o PATH"));
+
+    let config = tmp.write("p.toml", b"[output]\nformat = \"parquet\"\n");
+    let out = run([
+        std::ffi::OsStr::new("--config"),
+        config.as_os_str(),
+        std::ffi::OsStr::new("decode"),
+        input.as_os_str(),
+    ]);
+    assert_eq!(exit_code(&out), 4);
+    assert!(out.stdout.is_empty());
+}
+
+/// `--separate-errors` writes the errored rows to `<stem>_errors.parquet`.
+/// Requirements: L2-WRT-029, L2-WRT-019
+#[cfg(feature = "parquet")]
+#[test]
+fn decode_format_parquet_separate_errors_writes_two_files() {
+    let tmp = TempDir::new();
+    let mut bytes = one_valid_record();
+    bytes.extend(errored_record());
+    let input = tmp.write("rec.mie", &bytes);
+    let output = tmp.path().join("out.parquet");
+    let out = run([
+        std::ffi::OsStr::new("decode"),
+        input.as_os_str(),
+        std::ffi::OsStr::new("--format"),
+        std::ffi::OsStr::new("parquet"),
+        std::ffi::OsStr::new("--separate-errors"),
+        std::ffi::OsStr::new("-o"),
+        output.as_os_str(),
+    ]);
+    assert_eq!(exit_code(&out), 0);
+    assert!(is_parquet(&std::fs::read(&output).unwrap()));
+    let errors = tmp.path().join("out_errors.parquet");
+    assert!(
+        is_parquet(&std::fs::read(&errors).unwrap()),
+        "no errors file"
+    );
+}

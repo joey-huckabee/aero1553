@@ -31,6 +31,13 @@ use tablekit_csv::{
     CellFormat, CsvFormat, CsvOptions, LineEnding, TextBuilder, UnguardedRowWriter,
 };
 
+#[cfg(feature = "parquet")]
+mod parquet;
+#[cfg(feature = "parquet")]
+pub use parquet::{PARQUET_ROW_GROUP_ROWS, write_parquet, write_parquet_split};
+#[cfg(feature = "parquet")]
+pub(crate) use parquet::{write_parquet_split_threaded, write_parquet_threaded};
+
 // ── Path identity (L2-WRT-014) ────────────────────────────────────────
 
 /// Test whether `input` and `output` resolve to the same file.
@@ -617,15 +624,12 @@ fn describe_calendar_error(err: CalendarError, file_offset: u64) -> String {
 /// ~30 rows: 422,088 of them for a 16-file merge, most of its kernel time.
 const OUTPUT_BUFFER: usize = 256 * 1024;
 
-/// The 46 columns as tablekit writes them (L3-RS-002): the header's names, the vendor's
-/// hexadecimal words and six-decimal `DELTA` as cell formats, LF line endings. Only the rows
-/// go through it; [`CSV_HEADER`] is still written as is.
-#[expect(
-    clippy::expect_used,
-    reason = "built from constants only, so it cannot fail at run time; vendor_format_builds proves it"
-)]
-static VENDOR_FORMAT: LazyLock<CsvFormat> = LazyLock::new(|| {
-    let fields = CSV_HEADER
+/// The 46 output columns as tablekit types them: [`CSV_HEADER`]'s names, in its order. The CSV
+/// and the Parquet output share them (L2-WRT-029): `RT` is a `U8`, `DELTA` an `F64`, the
+/// 16-bit words (`WD01`..`WD32`, `STAT`, `CMD`, `ERROR_CODE`) `U16`s, and the rest text. The
+/// CSV writes the words in hexadecimal; Parquet stores them as numbers.
+fn output_fields() -> Vec<Field> {
+    CSV_HEADER
         .trim_end()
         .split(',')
         .map(|name| Field {
@@ -638,7 +642,18 @@ static VENDOR_FORMAT: LazyLock<CsvFormat> = LazyLock::new(|| {
                 _ => DataType::Text,
             },
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+/// The 46 columns as tablekit writes them (L3-RS-002): the header's names, the vendor's
+/// hexadecimal words and six-decimal `DELTA` as cell formats, LF line endings. Only the rows
+/// go through it; [`CSV_HEADER`] is still written as is.
+#[expect(
+    clippy::expect_used,
+    reason = "built from constants only, so it cannot fail at run time; vendor_format_builds proves it"
+)]
+static VENDOR_FORMAT: LazyLock<CsvFormat> = LazyLock::new(|| {
+    let fields = output_fields();
     let cell_formats = fields
         .iter()
         .filter_map(|f| match f.data_type {
@@ -994,52 +1009,11 @@ where
                 let streamed = render_all(messages, opts.time_render, false, threads, |block| {
                     writer.write_rendered(&block.main, block.main_rows)
                 });
-                let partial_info = match streamed {
-                    Ok(()) => None,
-                    Err(e) => match PartialStop::of(&e) {
-                        Some(stop) if opts.allow_partial => Some(stop),
-                        _ => return Err(e),
-                    },
-                };
+                let partial_info = partial_or_fail(streamed, opts.allow_partial)?;
                 let n = writer.finish()?;
                 (n, partial_info)
             };
-
-            match partial_info {
-                None => {
-                    atomic.commit()?;
-                    log_info!("wrote {} rows to {}", count, crate::text::show(&path));
-                    Ok(WriteOutcome {
-                        normal_count: count,
-                        error_count: 0,
-                        partial: None,
-                    })
-                }
-                Some(stop) => {
-                    let partial_path = atomic.commit_partial()?;
-                    log_warn!(
-                        "{}; wrote {} rows to {} (--allow-partial)",
-                        stop.reason,
-                        count,
-                        crate::text::show(&partial_path)
-                    );
-                    let PartialStop {
-                        offset,
-                        sync_losses,
-                        ..
-                    } = stop;
-                    Ok(WriteOutcome {
-                        normal_count: count,
-                        error_count: 0,
-                        partial: Some(PartialCommit {
-                            main_path: partial_path,
-                            errors_path: None,
-                            offset,
-                            sync_losses,
-                        }),
-                    })
-                }
-            }
+            commit_single_output(atomic, path, count, partial_info)
         }
         None => {
             let stdout = std::io::stdout();
@@ -1131,13 +1105,7 @@ where
             }
             Ok(())
         });
-        let partial_info = match streamed {
-            Ok(()) => None,
-            Err(e) => match PartialStop::of(&e) {
-                Some(stop) if opts.allow_partial => Some(stop),
-                _ => return Err(e),
-            },
-        };
+        let partial_info = partial_or_fail(streamed, opts.allow_partial)?;
 
         // Flush both CsvWriters before commit; dropping `main` releases its
         // borrow of `main_atomic`.
@@ -1164,6 +1132,66 @@ where
         },
         partial_info,
     )
+}
+
+/// The end of a stream for a writer: `Ok(None)` when it ran to its end, `Ok(Some(stop))` when
+/// `--allow-partial` turns its error into a `.partial` commit (L2-WRT-016), and the error
+/// itself otherwise.
+fn partial_or_fail(streamed: MieResult<()>, allow_partial: bool) -> MieResult<Option<PartialStop>> {
+    match streamed {
+        Ok(()) => Ok(None),
+        Err(e) => match PartialStop::of(&e) {
+            Some(stop) if allow_partial => Ok(Some(stop)),
+            _ => Err(e),
+        },
+    }
+}
+
+/// Commit a single output file whose `count` rows are written and flushed: over its
+/// destination, or as `<destination>.partial` when `partial_info` says an `--allow-partial`
+/// run stopped early (L2-WRT-016). Shared by the CSV and Parquet writers, so the two commit
+/// alike.
+fn commit_single_output(
+    atomic: AtomicCsvFile,
+    path: &Path,
+    count: u64,
+    partial_info: Option<PartialStop>,
+) -> MieResult<WriteOutcome> {
+    match partial_info {
+        None => {
+            atomic.commit()?;
+            log_info!("wrote {} rows to {}", count, crate::text::show(&path));
+            Ok(WriteOutcome {
+                normal_count: count,
+                error_count: 0,
+                partial: None,
+            })
+        }
+        Some(stop) => {
+            let partial_path = atomic.commit_partial()?;
+            log_warn!(
+                "{}; wrote {} rows to {} (--allow-partial)",
+                stop.reason,
+                count,
+                crate::text::show(&partial_path)
+            );
+            let PartialStop {
+                offset,
+                sync_losses,
+                ..
+            } = stop;
+            Ok(WriteOutcome {
+                normal_count: count,
+                error_count: 0,
+                partial: Some(PartialCommit {
+                    main_path: partial_path,
+                    errors_path: None,
+                    offset,
+                    sync_losses,
+                }),
+            })
+        }
+    }
 }
 
 /// The two atomic files plus their row counts, threaded into
@@ -1553,7 +1581,7 @@ mod tests {
         clippy::unreadable_literal,
         reason = "the fixture value is asserted verbatim as CSV text below (`,A,0.123456,`); digit separators here would break that correspondence"
     )]
-    fn sample_msg() -> MieMessage {
+    pub(super) fn sample_msg() -> MieMessage {
         MieMessage {
             timestamp: Timestamp::Irig(IrigTimestamp {
                 day: 10,
@@ -1582,7 +1610,7 @@ mod tests {
     }
 
     /// A message that routes to the errors file (`error_label() == "ERROR"`).
-    fn error_msg() -> MieMessage {
+    pub(super) fn error_msg() -> MieMessage {
         let mut m = sample_msg();
         m.type_word = TypeWord::from_raw(m.type_word.raw() | 1 << 14);
         m.optional_words.set_error_word(None);

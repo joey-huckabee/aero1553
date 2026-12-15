@@ -1,0 +1,801 @@
+//! Parquet output (`decode --format parquet`, L2-WRT-029), written by tablekit-parquet.
+//!
+//! The file holds the CSV's 46 columns, with its names, in its order, so a column of one is the
+//! same field as the column of the other ([`output_fields`]). Each cell holds the value the CSV
+//! shows, typed: `RT` a small integer, the 16-bit words (`WD01`..`WD32`, `STAT`, `CMD`,
+//! `ERROR_CODE`) integers where the CSV writes them in hexadecimal, `DELTA` a double where the
+//! CSV rounds it to six decimals, and the rest text. **Every cell the CSV leaves empty is a
+//! null**, and no other is.
+//!
+//! Records are gathered into columns on the calling thread and written as one row group per
+//! [`PARQUET_ROW_GROUP_ROWS`] rows, so memory is bounded by a row group, not by the file
+//! (`AGENTS.md`, "Streaming CSV"). The output is committed exactly as the CSV is -- a temp
+//! file beside the destination, renamed into place only when the whole decode succeeds, main
+//! before errors, `.partial` under `--allow-partial`, refused under `--no-clobber` -- through
+//! the same [`AtomicCsvFile`] and commit helpers.
+
+use std::fmt::Write as _;
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::mpsc;
+use std::thread::{self, ScopedJoinHandle};
+
+use tablekit::{Batch, Column, TableError, Text, Values};
+use tablekit_parquet::{ParquetOptions, ParquetWriter};
+
+use super::{
+    AtomicCsvFile, SplitCommit, WriteOptions, WriteOutcome, commit_single_output,
+    commit_split_outputs, describe_calendar_error, error_path_for, output_fields, partial_or_fail,
+    preflight_output,
+};
+use crate::error::{MieError, MieResult};
+use crate::models::{
+    Direction, MAX_DATA_WORDS, MieMessage, OutputTimeFormat, TimeRender, Timestamp,
+};
+
+/// Rows in one Parquet row group: the most records a Parquet output holds in memory at once
+/// (L2-WRT-029). On the golden `a-large` recording, 65,536-row groups made a file 5% larger
+/// than 131,072-row groups at the same speed, with a peak of 28 MiB against 46 MiB (57 against
+/// 91 with the encoding thread). The memory is a row group's, whatever the recording's size.
+pub const PARQUET_ROW_GROUP_ROWS: usize = 65_536;
+
+/// A column that may hold nulls: its values, with a placeholder where a row has none, and
+/// which rows have one.
+struct Nullable<T> {
+    values: Vec<T>,
+    present: Vec<bool>,
+}
+
+impl<T: Copy + Default> Nullable<T> {
+    fn new() -> Self {
+        Self {
+            values: Vec::new(),
+            present: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, value: Option<T>) {
+        self.values.push(value.unwrap_or_default());
+        self.present.push(value.is_some());
+    }
+
+    fn take(&mut self) -> (Vec<T>, Vec<bool>) {
+        (
+            std::mem::take(&mut self.values),
+            std::mem::take(&mut self.present),
+        )
+    }
+}
+
+/// A text column that may hold nulls. An empty string is stored as a null: the CSV cannot
+/// tell the two apart, and the Parquet file says what the CSV says.
+struct NullableText {
+    text: Text,
+    present: Vec<bool>,
+}
+
+impl NullableText {
+    fn new() -> Self {
+        Self {
+            text: Text::new(),
+            present: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, value: Option<&str>) {
+        match value {
+            Some(v) if !v.is_empty() => {
+                self.text.push(v);
+                self.present.push(true);
+            }
+            _ => {
+                self.text.push("");
+                self.present.push(false);
+            }
+        }
+    }
+
+    fn take(&mut self) -> (Text, Vec<bool>) {
+        (
+            std::mem::take(&mut self.text),
+            std::mem::take(&mut self.present),
+        )
+    }
+}
+
+/// The rows of one row group, column by column, in [`output_fields`]' order.
+struct Rows {
+    /// Rows gathered.
+    len: usize,
+    time_stamp: Text,
+    rt: Nullable<u8>,
+    msg: NullableText,
+    words: Vec<Nullable<u16>>,
+    stat: Nullable<u16>,
+    cmd: Nullable<u16>,
+    mux: NullableText,
+    bus: Text,
+    delta: Nullable<f64>,
+    error: NullableText,
+    error_code: Nullable<u16>,
+    /// A cell's text, built here before it is copied into its column.
+    scratch: String,
+}
+
+impl Rows {
+    fn new() -> Self {
+        Self {
+            len: 0,
+            time_stamp: Text::new(),
+            rt: Nullable::new(),
+            msg: NullableText::new(),
+            words: (0..MAX_DATA_WORDS).map(|_| Nullable::new()).collect(),
+            stat: Nullable::new(),
+            cmd: Nullable::new(),
+            mux: NullableText::new(),
+            bus: Text::new(),
+            delta: Nullable::new(),
+            error: NullableText::new(),
+            error_code: Nullable::new(),
+            scratch: String::new(),
+        }
+    }
+
+    /// Add `msg` as a row: the values [`super::render_message`] writes to the CSV, typed.
+    ///
+    /// The timestamp is rendered before any column grows, as the CSV renders it before the
+    /// row starts (L2-WRT-025): a calendar rendering that fails leaves every column as it was.
+    fn push(&mut self, msg: &MieMessage, render: TimeRender) -> MieResult<()> {
+        self.scratch.clear();
+        match msg.timestamp {
+            // `DAY:HH:MM:SS.uuuuuu`, byte-identical to `IrigTimestamp::format`.
+            Timestamp::Irig(t) if render.format == OutputTimeFormat::Doy => {
+                let _ = write!(
+                    self.scratch,
+                    "{}:{:02}:{:02}:{:02}.{:06}",
+                    t.day,
+                    t.hour,
+                    t.minute,
+                    t.second,
+                    t.microsecond % 1_000_000
+                );
+            }
+            ts => {
+                let text = ts
+                    .format_with(render)
+                    .map_err(|e| MieError::CalendarUnavailable {
+                        detail: describe_calendar_error(e, msg.file_offset),
+                    })?;
+                self.scratch.push_str(&text);
+            }
+        }
+        self.time_stamp.push(&self.scratch);
+
+        match msg.command_word {
+            Some(cw) => {
+                self.rt.push(Some(cw.rt));
+                self.scratch.clear();
+                let _ = write!(
+                    self.scratch,
+                    "{}{}",
+                    cw.subaddress,
+                    match cw.direction {
+                        Direction::Transmit => 'T',
+                        Direction::Receive => 'R',
+                    }
+                );
+                self.msg.push(Some(&self.scratch));
+            }
+            None => {
+                self.rt.push(None);
+                self.msg.push(None);
+            }
+        }
+
+        let words = msg.data_words.as_slice();
+        for (i, column) in self.words.iter_mut().enumerate() {
+            column.push(words.get(i).copied());
+        }
+        self.stat.push(msg.status_word());
+        self.cmd.push(msg.command_word.map(|cw| cw.raw));
+        self.mux.push(msg.mux.as_deref().map(String::as_str));
+        self.bus.push(msg.bus().as_str());
+        self.delta.push(msg.delta.get());
+        self.error.push(Some(msg.error_label()));
+        self.error_code.push(msg.error_word());
+        self.len += 1;
+        Ok(())
+    }
+
+    /// The rows gathered so far as a batch, leaving this empty for the next row group.
+    fn take_batch(&mut self) -> Result<Batch, TableError> {
+        let rows = std::mem::take(&mut self.len);
+        let mut values: Vec<(Values, Option<Vec<bool>>)> = Vec::with_capacity(46);
+        values.push((Values::Text(std::mem::take(&mut self.time_stamp)), None));
+        let (v, p) = self.rt.take();
+        values.push((Values::U8(v), Some(p)));
+        let (v, p) = self.msg.take();
+        values.push((Values::Text(v), Some(p)));
+        for column in &mut self.words {
+            let (v, p) = column.take();
+            values.push((Values::U16(v), Some(p)));
+        }
+        for column in [&mut self.stat, &mut self.cmd] {
+            let (v, p) = column.take();
+            values.push((Values::U16(v), Some(p)));
+        }
+        let (v, p) = self.mux.take();
+        values.push((Values::Text(v), Some(p)));
+        values.push(empty_text(rows)); // TERM_NAME
+        values.push((Values::Text(std::mem::take(&mut self.bus)), None));
+        let (v, p) = self.delta.take();
+        values.push((Values::F64(v), Some(p)));
+        for _ in ["IM_GAP", "RCV_GAP", "XMT_GAP"] {
+            values.push(empty_text(rows));
+        }
+        let (v, p) = self.error.take();
+        values.push((Values::Text(v), Some(p)));
+        let (v, p) = self.error_code.take();
+        values.push((Values::U16(v), Some(p)));
+
+        let columns = output_fields()
+            .into_iter()
+            .zip(values)
+            .map(|(field, (values, present))| match present {
+                Some(present) => Column::with_missing(field.name, values, present),
+                None => Ok(Column::new(field.name, values)),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Batch::new(columns)
+    }
+}
+
+/// A column the vendor layout keeps and the decoder never fills: `rows` nulls.
+fn empty_text(rows: usize) -> (Values, Option<Vec<bool>>) {
+    let mut text = Text::with_capacity(rows, 0);
+    for _ in 0..rows {
+        text.push("");
+    }
+    (Values::Text(text), Some(vec![false; rows]))
+}
+
+/// Where a [`Sink`]'s row groups are encoded: on the calling thread, or on a thread of the
+/// sink's own, which encodes one row group while the calling thread decodes the next.
+enum Encoder<'s, W: Write + Send> {
+    Here(ParquetWriter<W>),
+    Thread {
+        /// Full row groups for the thread. Bounded at one waiting, so memory stays at about
+        /// three row groups: one gathering, one waiting, one being encoded.
+        groups: mpsc::SyncSender<Batch>,
+        thread: ScopedJoinHandle<'s, Result<ParquetWriter<W>, TableError>>,
+    },
+}
+
+/// One Parquet output: its encoder, the row group being gathered, and the rows written.
+struct Sink<'s, W: Write + Send> {
+    /// `None` only after the encoding thread stopped on an error, which was returned.
+    encoder: Option<Encoder<'s, W>>,
+    rows: Rows,
+    written: u64,
+    destination: String,
+}
+
+impl<'s, W: Write + Send + 's> Sink<'s, W> {
+    /// A sink writing to `out`, encoding on a thread of its own when `scope` is given.
+    fn new<'e>(
+        out: W,
+        destination: String,
+        scope: Option<&'s thread::Scope<'s, 'e>>,
+    ) -> MieResult<Self> {
+        let writer = ParquetWriter::new(out, output_fields(), &ParquetOptions::default())
+            .map_err(|e| table_error(&destination, e))?;
+        let encoder = match scope {
+            None => Encoder::Here(writer),
+            Some(scope) => {
+                let (groups, received) = mpsc::sync_channel::<Batch>(1);
+                let thread = scope.spawn(move || {
+                    let mut writer = writer;
+                    for batch in received {
+                        writer.write(&batch)?;
+                    }
+                    Ok(writer)
+                });
+                Encoder::Thread { groups, thread }
+            }
+        };
+        Ok(Self {
+            encoder: Some(encoder),
+            rows: Rows::new(),
+            written: 0,
+            destination,
+        })
+    }
+
+    fn push(&mut self, msg: &MieMessage, render: TimeRender) -> MieResult<()> {
+        self.rows.push(msg, render)?;
+        if self.rows.len == PARQUET_ROW_GROUP_ROWS {
+            self.write_row_group()?;
+        }
+        Ok(())
+    }
+
+    /// Hand the rows gathered so far to the encoder as one row group.
+    fn write_row_group(&mut self) -> MieResult<()> {
+        if self.rows.len == 0 {
+            return Ok(());
+        }
+        let batch = self
+            .rows
+            .take_batch()
+            .map_err(|e| table_error(&self.destination, e))?;
+        let rows = batch.rows() as u64;
+        match &mut self.encoder {
+            Some(Encoder::Here(writer)) => writer
+                .write(&batch)
+                .map_err(|e| table_error(&self.destination, e))?,
+            Some(Encoder::Thread { groups, .. }) => {
+                if groups.send(batch).is_err() {
+                    // The thread stopped on an error: report it.
+                    return Err(self
+                        .take_writer()
+                        .err()
+                        .unwrap_or_else(|| stopped(&self.destination)));
+                }
+            }
+            None => {
+                return Err(self
+                    .take_writer()
+                    .err()
+                    .unwrap_or_else(|| stopped(&self.destination)));
+            }
+        }
+        self.written += rows;
+        Ok(())
+    }
+
+    /// The writer, every row group handed to it encoded: from the thread, once it has
+    /// encoded the last one, or the error that stopped it.
+    fn take_writer(&mut self) -> MieResult<ParquetWriter<W>> {
+        match self.encoder.take() {
+            Some(Encoder::Here(writer)) => Ok(writer),
+            Some(Encoder::Thread { groups, thread }) => {
+                drop(groups);
+                match thread.join() {
+                    Ok(done) => done.map_err(|e| table_error(&self.destination, e)),
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
+            None => Err(stopped(&self.destination)),
+        }
+    }
+
+    /// Write the last row group and the footer; the caller commits the file.
+    fn finish(mut self) -> MieResult<u64> {
+        self.write_row_group()?;
+        self.take_writer()?
+            .finish()
+            .map_err(|e| table_error(&self.destination, e))?;
+        Ok(self.written)
+    }
+}
+
+/// The error of a sink used after its encoder failed, which the decoder's writers never do.
+#[cold]
+fn stopped(destination: &str) -> MieError {
+    table_error(
+        destination,
+        TableError::Format("the Parquet encoder had already stopped".into()),
+    )
+}
+
+/// A tablekit error as the writer error the CLI classifies (L2-WRT-024). An I/O error keeps
+/// its kind -- a full disk is still a full disk; anything else is the Parquet writer refusing
+/// the data, which the decoder's fixed schema never causes.
+#[cold]
+fn table_error(destination: &str, e: TableError) -> MieError {
+    let source = match e {
+        TableError::Io(io) => io,
+        other => io::Error::other(other.to_string()),
+    };
+    MieError::WriterError {
+        destination: destination.to_owned(),
+        source,
+    }
+}
+
+/// Stream `messages` to a Parquet file at `output`, every record in one file with its
+/// `ERROR` / `ERROR_CODE` populated (the inline error mode).
+///
+/// The safety rules are [`super::write_csv`]'s: the same pre-flight (L2-WRT-014,
+/// L2-WRT-017), a temp file committed only on success (no-replace under `no_clobber`,
+/// L2-WRT-023), and `<output>.partial` under `allow_partial` (L2-WRT-016). Parquet has no
+/// standard-output form: it is written to a file or not at all.
+///
+/// Row groups are encoded on a thread of their own while the next is decoded, as
+/// [`write_parquet_threaded`] with [`super::default_threads`]; the file is the same either way.
+///
+/// # Errors
+///
+/// As [`super::write_csv`] with a path.
+pub fn write_parquet<I>(messages: I, output: &Path, opts: WriteOptions) -> MieResult<WriteOutcome>
+where
+    I: IntoIterator<Item = MieResult<MieMessage>>,
+{
+    write_parquet_threaded(messages, output, opts, super::default_threads())
+}
+
+/// [`write_parquet`] with the CLI's thread count (`--threads`, L2-WRT-027): `0` encodes on the
+/// calling thread, any other count on one thread per output file. The file is identical at
+/// every count.
+pub(crate) fn write_parquet_threaded<I>(
+    messages: I,
+    output: &Path,
+    opts: WriteOptions,
+    threads: usize,
+) -> MieResult<WriteOutcome>
+where
+    I: IntoIterator<Item = MieResult<MieMessage>>,
+{
+    preflight_output(output, false, &opts)?;
+    let mut atomic = AtomicCsvFile::create(output.to_path_buf())?.no_clobber(opts.no_clobber);
+    let (count, partial_info) = thread::scope(|scope| {
+        let scope = (threads > 0).then_some(scope);
+        let mut sink = Sink::new(&mut atomic, output.display().to_string(), scope)?;
+        let streamed = messages
+            .into_iter()
+            .try_for_each(|m| sink.push(&m?, opts.time_render));
+        let partial_info = partial_or_fail(streamed, opts.allow_partial)?;
+        MieResult::Ok((sink.finish()?, partial_info))
+    })?;
+    commit_single_output(atomic, output, count, partial_info)
+}
+
+/// Stream `messages` to two Parquet files: clean records to `output`, errored and spurious
+/// ones to `<stem>_errors<suffix>` (the separate error mode), committed main first
+/// (L2-WRT-019).
+///
+/// The errors file is committed only if an error row was written, as the CSV's is; its temp
+/// file exists for the run and is removed otherwise.
+///
+/// # Errors
+///
+/// As [`super::write_csv_split`].
+pub fn write_parquet_split<I>(
+    messages: I,
+    output: &Path,
+    opts: WriteOptions,
+) -> MieResult<WriteOutcome>
+where
+    I: IntoIterator<Item = MieResult<MieMessage>>,
+{
+    write_parquet_split_threaded(messages, output, opts, super::default_threads())
+}
+
+/// [`write_parquet_split`] with the CLI's thread count; see [`write_parquet_threaded`].
+pub(crate) fn write_parquet_split_threaded<I>(
+    messages: I,
+    output: &Path,
+    opts: WriteOptions,
+    threads: usize,
+) -> MieResult<WriteOutcome>
+where
+    I: IntoIterator<Item = MieResult<MieMessage>>,
+{
+    preflight_output(output, true, &opts)?;
+    let error_path = error_path_for(output);
+    let mut main_atomic = AtomicCsvFile::create(output.to_path_buf())?.no_clobber(opts.no_clobber);
+    let mut errors_atomic = AtomicCsvFile::create(error_path.clone())?.no_clobber(opts.no_clobber);
+    let (normal_count, error_count, partial_info) = thread::scope(|scope| {
+        let scope = (threads > 0).then_some(scope);
+        let mut main = Sink::new(&mut main_atomic, output.display().to_string(), scope)?;
+        let mut errors = Sink::new(&mut errors_atomic, error_path.display().to_string(), scope)?;
+        let streamed = messages.into_iter().try_for_each(|m| {
+            let m = m?;
+            if m.error_label().is_empty() {
+                main.push(&m, opts.time_render)
+            } else {
+                errors.push(&m, opts.time_render)
+            }
+        });
+        let partial_info = partial_or_fail(streamed, opts.allow_partial)?;
+        let error_rows = errors.written + errors.rows.len as u64;
+        let n_errors = if error_rows > 0 { errors.finish()? } else { 0 };
+        MieResult::Ok((main.finish()?, n_errors, partial_info))
+    })?;
+    commit_split_outputs(
+        SplitCommit {
+            main_atomic,
+            // No error row: the temp is dropped, and removed, uncommitted.
+            errors_atomic: (error_count > 0).then_some(errors_atomic),
+            output,
+            error_path: &error_path,
+            normal_count,
+            error_count,
+        },
+        partial_info,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{error_msg, sample_msg};
+    use super::*;
+    use crate::models::{DeltaSeconds, IrigTimestamp};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tablekit::Value;
+
+    /// A fresh, empty directory for one test, so what it leaves can be listed.
+    fn scratch() -> PathBuf {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "aero1553-parquet-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The names in `dir`, sorted.
+    fn listing(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn opts() -> WriteOptions {
+        WriteOptions::default()
+    }
+
+    /// Records of every shape a cell can take: words from none to 32, a record without a
+    /// Command Word, errored rows, a `MUX` and none, an uncalibrated `DELTA`.
+    fn varied(n: u32) -> Vec<MieMessage> {
+        let mux = Arc::new("aa".to_string());
+        (0..n)
+            .map(|i| {
+                let mut m = if i % 7 == 3 {
+                    error_msg()
+                } else {
+                    sample_msg()
+                };
+                let words: Vec<u16> = (0..i % 33)
+                    .map(|w| {
+                        u16::try_from(w).unwrap().wrapping_mul(0x1F3D)
+                            ^ u16::try_from(i % 0x1_0000).unwrap()
+                    })
+                    .collect();
+                m.data_words = crate::models::DataWords::from_slice(&words);
+                if let Timestamp::Irig(t) = &mut m.timestamp {
+                    t.microsecond = i * 37 % 1_000_000;
+                    t.day = 1 + (i % 366) as u16;
+                }
+                m.delta = if i % 5 == 0 {
+                    DeltaSeconds::NONE
+                } else {
+                    DeltaSeconds::new(f64::from(i) * 1.000_000_5e-6)
+                };
+                if i % 11 == 0 {
+                    m.command_word = None;
+                }
+                if i % 2 == 0 {
+                    m.mux = Some(Arc::clone(&mux));
+                }
+                m
+            })
+            .collect()
+    }
+
+    /// A batch cell as the CSV writes it: the words in four hexadecimal digits, `DELTA` to
+    /// six decimals, a null as an empty cell.
+    fn as_csv(name: &str, value: Value<'_>) -> String {
+        match value {
+            Value::Missing => String::new(),
+            Value::U16(v) => format!("{v:04X}"),
+            Value::U8(v) => v.to_string(),
+            Value::F64(v) => {
+                assert_eq!(name, "DELTA");
+                format!("{v:.6}")
+            }
+            Value::Text(t) => {
+                assert!(!t.is_empty(), "{name}: an empty string, not a null");
+                t.to_string()
+            }
+            other => panic!("{name}: unexpected {other:?}"),
+        }
+    }
+
+    /// Every cell of a row group is the CSV's cell for the same record, typed, and null
+    /// exactly where the CSV's is empty -- over every cell shape, and through a row group
+    /// boundary (`take_batch` leaves the columns empty for the next).
+    /// Requirements: L1-OUT-005, L2-WRT-029
+    #[test]
+    fn row_group_cells_are_the_csv_cells() {
+        let msgs = varied(2_000);
+        let mut rows = Rows::new();
+        for chunk in msgs.chunks(700) {
+            for m in chunk {
+                rows.push(m, TimeRender::doy()).unwrap();
+            }
+            let batch = rows.take_batch().unwrap();
+            assert_eq!(rows.len, 0);
+            assert_eq!(batch.rows(), chunk.len());
+            let names: Vec<_> = batch.columns().iter().map(Column::name).collect();
+            assert_eq!(names.join(","), super::super::CSV_HEADER.trim_end());
+            for (r, m) in chunk.iter().enumerate() {
+                let mut csv = Vec::new();
+                super::super::render_message(&mut csv, m, TimeRender::doy(), None).unwrap();
+                let csv = String::from_utf8(csv).unwrap();
+                let want: Vec<&str> = csv.trim_end().split(',').collect();
+                let got: Vec<String> = batch
+                    .columns()
+                    .iter()
+                    .map(|c| as_csv(c.name(), c.value(r)))
+                    .collect();
+                assert_eq!(got, want, "row {r}");
+            }
+        }
+    }
+
+    /// The `TIME_STAMP` renderings other than day-of-year are the CSV's too.
+    /// Requirements: L2-WRT-029, L2-WRT-025
+    #[test]
+    fn calendar_renderings_are_the_csv_renderings() {
+        let m = sample_msg();
+        for render in [
+            TimeRender::new(OutputTimeFormat::Iso, Some(2024), 0).unwrap(),
+            TimeRender::new(OutputTimeFormat::Dom, Some(2023), -330).unwrap(),
+        ] {
+            let mut rows = Rows::new();
+            rows.push(&m, render).unwrap();
+            let batch = rows.take_batch().unwrap();
+            let mut csv = Vec::new();
+            super::super::render_message(&mut csv, &m, render, None).unwrap();
+            let csv = String::from_utf8(csv).unwrap();
+            let want = csv.split(',').next().unwrap();
+            assert_eq!(as_csv("TIME_STAMP", batch.columns()[0].value(0)), want);
+        }
+    }
+
+    /// A record the calendar cannot place is refused before any column grows, so the rows
+    /// gathered stay aligned; and a decode that meets one commits nothing and leaves no temp.
+    /// Requirements: L2-WRT-029, L2-WRT-026
+    #[test]
+    fn calendar_failure_commits_nothing() {
+        let mut bad = sample_msg();
+        if let Timestamp::Irig(t) = &mut bad.timestamp {
+            *t = IrigTimestamp { day: 366, ..*t };
+        }
+        let render = TimeRender::new(OutputTimeFormat::Iso, Some(2023), 0).unwrap();
+        let mut rows = Rows::new();
+        rows.push(&sample_msg(), render).unwrap();
+        assert!(rows.push(&bad, render).is_err());
+        assert_eq!(rows.take_batch().unwrap().rows(), 1);
+
+        let dir = scratch();
+        let dest = dir.join("out.parquet");
+        let msgs = vec![Ok(sample_msg()), Ok(bad)];
+        let opts = WriteOptions {
+            time_render: render,
+            ..opts()
+        };
+        let e = write_parquet(msgs, &dest, opts).unwrap_err();
+        assert!(matches!(e, MieError::CalendarUnavailable { .. }), "{e:?}");
+        assert_eq!(listing(&dir), Vec::<String>::new());
+    }
+
+    /// The file is the same, byte for byte, at every thread count, over several row
+    /// groups and a short last one; it is a Parquet file, header and footer.
+    /// Requirements: L2-WRT-029, L2-WRT-027, L3-RS-022
+    #[test]
+    fn identical_at_every_thread_count() {
+        let rows = PARQUET_ROW_GROUP_ROWS * 2 + 123;
+        let msgs = varied(u32::try_from(rows).unwrap());
+        let dir = scratch();
+        let mut files = Vec::new();
+        for threads in [0, 1, 3] {
+            let dest = dir.join(format!("t{threads}.parquet"));
+            let outcome =
+                write_parquet_threaded(msgs.iter().cloned().map(Ok), &dest, opts(), threads)
+                    .unwrap();
+            assert_eq!(outcome.normal_count, rows as u64);
+            files.push(std::fs::read(&dest).unwrap());
+        }
+        assert!(files[0].starts_with(b"PAR1") && files[0].ends_with(b"PAR1"));
+        assert!(
+            files.iter().all(|f| *f == files[0]),
+            "files differ by thread count"
+        );
+        assert_eq!(listing(&dir), ["t0.parquet", "t1.parquet", "t3.parquet"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--separate-errors`: the clean rows to the destination, the errored ones to
+    /// `_errors`, which exists only when it has a row.
+    /// Requirements: L2-WRT-029, L2-WRT-019
+    #[test]
+    fn split_writes_the_errors_file_only_with_error_rows() {
+        for threads in [0, 2] {
+            let dir = scratch();
+            let dest = dir.join("out.parquet");
+            let msgs = vec![Ok(sample_msg()), Ok(error_msg()), Ok(sample_msg())];
+            let outcome = write_parquet_split_threaded(msgs, &dest, opts(), threads).unwrap();
+            assert_eq!((outcome.normal_count, outcome.error_count), (2, 1));
+            assert_eq!(listing(&dir), ["out.parquet", "out_errors.parquet"]);
+
+            let dir = scratch();
+            let dest = dir.join("out.parquet");
+            let outcome =
+                write_parquet_split_threaded(vec![Ok(sample_msg())], &dest, opts(), threads)
+                    .unwrap();
+            assert_eq!((outcome.normal_count, outcome.error_count), (1, 0));
+            assert_eq!(listing(&dir), ["out.parquet"], "threads={threads}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// `--allow-partial`: an unrecoverable sync loss commits the rows before it as a
+    /// complete Parquet file at `<destination>.partial`, and touches nothing else.
+    /// Requirements: L2-WRT-029, L2-WRT-016
+    #[test]
+    fn partial_is_a_complete_file() {
+        for threads in [0, 2] {
+            let dir = scratch();
+            let dest = dir.join("out.parquet");
+            let msgs = vec![
+                Ok(sample_msg()),
+                Ok(error_msg()),
+                Err(MieError::UnrecoverableSyncLoss {
+                    offset: 0x40,
+                    sync_losses: 1,
+                }),
+            ];
+            let opts = WriteOptions {
+                allow_partial: true,
+                ..opts()
+            };
+            let outcome = write_parquet_threaded(msgs, &dest, opts, threads).unwrap();
+            let partial = outcome.partial.unwrap();
+            assert_eq!(partial.main_path, dir.join("out.parquet.partial"));
+            assert_eq!(outcome.normal_count, 2);
+            let bytes = std::fs::read(&partial.main_path).unwrap();
+            assert!(bytes.starts_with(b"PAR1") && bytes.ends_with(b"PAR1"));
+            assert_eq!(listing(&dir), ["out.parquet.partial"]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Without `--allow-partial` the same stream fails and commits nothing; under
+    /// `--no-clobber` an existing destination is refused and left as it was.
+    /// Requirements: L2-WRT-029, L2-WRT-017
+    #[test]
+    fn failures_commit_nothing() {
+        let dir = scratch();
+        let dest = dir.join("out.parquet");
+        let msgs = vec![
+            Ok(sample_msg()),
+            Err(MieError::UnrecoverableSyncLoss {
+                offset: 0x40,
+                sync_losses: 1,
+            }),
+        ];
+        assert!(write_parquet(msgs, &dest, opts()).is_err());
+        assert_eq!(listing(&dir), Vec::<String>::new());
+
+        std::fs::write(&dest, b"keep").unwrap();
+        let opts = WriteOptions {
+            no_clobber: true,
+            ..opts()
+        };
+        let e = write_parquet(vec![Ok(sample_msg())], &dest, opts).unwrap_err();
+        assert!(matches!(e, MieError::ClobberRefused { .. }), "{e:?}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"keep");
+        assert_eq!(listing(&dir), ["out.parquet"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
