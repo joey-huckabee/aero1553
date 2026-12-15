@@ -188,8 +188,9 @@ disk to CSV:
    `*_threaded` variants, and a caller with its own destination -- the Python binding's
    text-stream output -- uses the public `CsvWriter::write_messages(messages, threads)`.
    **`writer/parquet.rs`** is `--format parquet` (L2-WRT-029, behind the `parquet` feature):
-   the same 46 columns typed, an empty CSV cell a null, gathered into row groups of 65,536
-   records on the calling thread and encoded by tablekit-parquet -- on a thread of its own per
+   the same 46 columns typed, an empty CSV cell a null, gathered into row groups
+   (`--parquet-row-group-rows`, default 65,536) on the calling thread and encoded by
+   tablekit-parquet (`--parquet-compression`, default Snappy) -- on a thread of its own per
    file when `--threads` is above 0. It commits through the CSV's `AtomicCsvFile` and commit
    helpers, so the two formats keep one set of destination rules.
 9. **`config.rs`**: hand-rolled TOML loader for our flat schema: sections and `key = value` with
@@ -297,7 +298,8 @@ be added without classifying it on both sides.
 - **Streaming CSV.** Rows must flow through a `Write` impl as they are produced. Do not
   introduce `Vec<MieMessage>` or `Vec<Row>` buffering in the writer; constant memory is the
   design point. Parquet is columnar and cannot stream a row at a time; its bound is one row
-  group (`PARQUET_ROW_GROUP_ROWS`), never the file.
+  group (`--parquet-row-group-rows`, default 65,536, deliberately uncapped: the
+  operator sizes it to the machine), never the file.
 - **A Parquet file is the CSV in another encoding** (`L1-OUT-005`, `L2-WRT-029`): same rows,
   same columns, a null exactly where the CSV's cell is empty. A change to what the CSV writes
   changes the Parquet file with it; `python/tests/test_parquet.py` compares the two cell by

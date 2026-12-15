@@ -8,7 +8,7 @@
 //! null**, and no other is.
 //!
 //! Records are gathered into columns on the calling thread and written as one row group per
-//! [`PARQUET_ROW_GROUP_ROWS`] rows, so memory is bounded by a row group, not by the file
+//! [`ParquetSettings::row_group_rows`] rows, so memory is bounded by a row group, not by the file
 //! (`AGENTS.md`, "Streaming CSV"). The output is committed exactly as the CSV is -- a temp
 //! file beside the destination, renamed into place only when the whole decode succeeds, main
 //! before errors, `.partial` under `--allow-partial`, refused under `--no-clobber` -- through
@@ -24,20 +24,14 @@ use tablekit::{Batch, Column, TableError, Text, Values};
 use tablekit_parquet::{ParquetOptions, ParquetWriter};
 
 use super::{
-    AtomicCsvFile, SplitCommit, WriteOptions, WriteOutcome, commit_single_output,
-    commit_split_outputs, describe_calendar_error, error_path_for, output_fields, partial_or_fail,
-    preflight_output,
+    AtomicCsvFile, ParquetCompression, ParquetSettings, SplitCommit, WriteOptions, WriteOutcome,
+    commit_single_output, commit_split_outputs, describe_calendar_error, error_path_for,
+    output_fields, partial_or_fail, preflight_output,
 };
 use crate::error::{MieError, MieResult};
 use crate::models::{
     Direction, MAX_DATA_WORDS, MieMessage, OutputTimeFormat, TimeRender, Timestamp,
 };
-
-/// Rows in one Parquet row group: the most records a Parquet output holds in memory at once
-/// (L2-WRT-029). On the golden `a-large` recording, 65,536-row groups made a file 5% larger
-/// than 131,072-row groups at the same speed, with a peak of 28 MiB against 46 MiB (57 against
-/// 91 with the encoding thread). The memory is a row group's, whatever the recording's size.
-pub const PARQUET_ROW_GROUP_ROWS: usize = 65_536;
 
 /// A column that may hold nulls: its values, with a placeholder where a row has none, and
 /// which rows have one.
@@ -276,8 +270,23 @@ struct Sink<'s, W: Write + Send> {
     /// `None` only after the encoding thread stopped on an error, which was returned.
     encoder: Option<Encoder<'s, W>>,
     rows: Rows,
+    /// Rows per row group, at least 1.
+    group_rows: usize,
     written: u64,
     destination: String,
+}
+
+/// tablekit's options for `settings`, the rest left at tablekit's defaults.
+fn table_options(settings: ParquetSettings) -> ParquetOptions {
+    ParquetOptions {
+        compression: match settings.compression {
+            ParquetCompression::Snappy => tablekit_parquet::ParquetCompression::Snappy,
+            ParquetCompression::Zstd => tablekit_parquet::ParquetCompression::Zstd,
+            ParquetCompression::Gzip => tablekit_parquet::ParquetCompression::Gzip,
+            ParquetCompression::None => tablekit_parquet::ParquetCompression::None,
+        },
+        ..ParquetOptions::default()
+    }
 }
 
 impl<'s, W: Write + Send + 's> Sink<'s, W> {
@@ -285,9 +294,10 @@ impl<'s, W: Write + Send + 's> Sink<'s, W> {
     fn new<'e>(
         out: W,
         destination: String,
+        settings: ParquetSettings,
         scope: Option<&'s thread::Scope<'s, 'e>>,
     ) -> MieResult<Self> {
-        let writer = ParquetWriter::new(out, output_fields(), &ParquetOptions::default())
+        let writer = ParquetWriter::new(out, output_fields(), &table_options(settings))
             .map_err(|e| table_error(&destination, e))?;
         let encoder = match scope {
             None => Encoder::Here(writer),
@@ -306,6 +316,7 @@ impl<'s, W: Write + Send + 's> Sink<'s, W> {
         Ok(Self {
             encoder: Some(encoder),
             rows: Rows::new(),
+            group_rows: settings.row_group_rows.max(1),
             written: 0,
             destination,
         })
@@ -313,7 +324,7 @@ impl<'s, W: Write + Send + 's> Sink<'s, W> {
 
     fn push(&mut self, msg: &MieMessage, render: TimeRender) -> MieResult<()> {
         self.rows.push(msg, render)?;
-        if self.rows.len == PARQUET_ROW_GROUP_ROWS {
+        if self.rows.len == self.group_rows {
             self.write_row_group()?;
         }
         Ok(())
@@ -418,11 +429,16 @@ fn table_error(destination: &str, e: TableError) -> MieError {
 /// # Errors
 ///
 /// As [`super::write_csv`] with a path.
-pub fn write_parquet<I>(messages: I, output: &Path, opts: WriteOptions) -> MieResult<WriteOutcome>
+pub fn write_parquet<I>(
+    messages: I,
+    output: &Path,
+    opts: WriteOptions,
+    parquet: ParquetSettings,
+) -> MieResult<WriteOutcome>
 where
     I: IntoIterator<Item = MieResult<MieMessage>>,
 {
-    write_parquet_threaded(messages, output, opts, super::default_threads())
+    write_parquet_threaded(messages, output, opts, parquet, super::default_threads())
 }
 
 /// [`write_parquet`] with the CLI's thread count (`--threads`, L2-WRT-027): `0` encodes on the
@@ -432,6 +448,7 @@ pub(crate) fn write_parquet_threaded<I>(
     messages: I,
     output: &Path,
     opts: WriteOptions,
+    parquet: ParquetSettings,
     threads: usize,
 ) -> MieResult<WriteOutcome>
 where
@@ -441,7 +458,7 @@ where
     let mut atomic = AtomicCsvFile::create(output.to_path_buf())?.no_clobber(opts.no_clobber);
     let (count, partial_info) = thread::scope(|scope| {
         let scope = (threads > 0).then_some(scope);
-        let mut sink = Sink::new(&mut atomic, output.display().to_string(), scope)?;
+        let mut sink = Sink::new(&mut atomic, output.display().to_string(), parquet, scope)?;
         let streamed = messages
             .into_iter()
             .try_for_each(|m| sink.push(&m?, opts.time_render));
@@ -465,11 +482,12 @@ pub fn write_parquet_split<I>(
     messages: I,
     output: &Path,
     opts: WriteOptions,
+    parquet: ParquetSettings,
 ) -> MieResult<WriteOutcome>
 where
     I: IntoIterator<Item = MieResult<MieMessage>>,
 {
-    write_parquet_split_threaded(messages, output, opts, super::default_threads())
+    write_parquet_split_threaded(messages, output, opts, parquet, super::default_threads())
 }
 
 /// [`write_parquet_split`] with the CLI's thread count; see [`write_parquet_threaded`].
@@ -477,6 +495,7 @@ pub(crate) fn write_parquet_split_threaded<I>(
     messages: I,
     output: &Path,
     opts: WriteOptions,
+    parquet: ParquetSettings,
     threads: usize,
 ) -> MieResult<WriteOutcome>
 where
@@ -488,8 +507,18 @@ where
     let mut errors_atomic = AtomicCsvFile::create(error_path.clone())?.no_clobber(opts.no_clobber);
     let (normal_count, error_count, partial_info) = thread::scope(|scope| {
         let scope = (threads > 0).then_some(scope);
-        let mut main = Sink::new(&mut main_atomic, output.display().to_string(), scope)?;
-        let mut errors = Sink::new(&mut errors_atomic, error_path.display().to_string(), scope)?;
+        let mut main = Sink::new(
+            &mut main_atomic,
+            output.display().to_string(),
+            parquet,
+            scope,
+        )?;
+        let mut errors = Sink::new(
+            &mut errors_atomic,
+            error_path.display().to_string(),
+            parquet,
+            scope,
+        )?;
         let streamed = messages.into_iter().try_for_each(|m| {
             let m = m?;
             if m.error_label().is_empty() {
@@ -685,7 +714,7 @@ mod tests {
             time_render: render,
             ..opts()
         };
-        let e = write_parquet(msgs, &dest, opts).unwrap_err();
+        let e = write_parquet(msgs, &dest, opts, ParquetSettings::default()).unwrap_err();
         assert!(matches!(e, MieError::CalendarUnavailable { .. }), "{e:?}");
         assert_eq!(listing(&dir), Vec::<String>::new());
     }
@@ -695,15 +724,20 @@ mod tests {
     /// Requirements: L2-WRT-029, L2-WRT-027, L3-RS-022
     #[test]
     fn identical_at_every_thread_count() {
-        let rows = PARQUET_ROW_GROUP_ROWS * 2 + 123;
+        let rows = super::super::DEFAULT_PARQUET_ROW_GROUP_ROWS * 2 + 123;
         let msgs = varied(u32::try_from(rows).unwrap());
         let dir = scratch();
         let mut files = Vec::new();
         for threads in [0, 1, 3] {
             let dest = dir.join(format!("t{threads}.parquet"));
-            let outcome =
-                write_parquet_threaded(msgs.iter().cloned().map(Ok), &dest, opts(), threads)
-                    .unwrap();
+            let outcome = write_parquet_threaded(
+                msgs.iter().cloned().map(Ok),
+                &dest,
+                opts(),
+                ParquetSettings::default(),
+                threads,
+            )
+            .unwrap();
             assert_eq!(outcome.normal_count, rows as u64);
             files.push(std::fs::read(&dest).unwrap());
         }
@@ -725,15 +759,27 @@ mod tests {
             let dir = scratch();
             let dest = dir.join("out.parquet");
             let msgs = vec![Ok(sample_msg()), Ok(error_msg()), Ok(sample_msg())];
-            let outcome = write_parquet_split_threaded(msgs, &dest, opts(), threads).unwrap();
+            let outcome = write_parquet_split_threaded(
+                msgs,
+                &dest,
+                opts(),
+                ParquetSettings::default(),
+                threads,
+            )
+            .unwrap();
             assert_eq!((outcome.normal_count, outcome.error_count), (2, 1));
             assert_eq!(listing(&dir), ["out.parquet", "out_errors.parquet"]);
 
             let dir = scratch();
             let dest = dir.join("out.parquet");
-            let outcome =
-                write_parquet_split_threaded(vec![Ok(sample_msg())], &dest, opts(), threads)
-                    .unwrap();
+            let outcome = write_parquet_split_threaded(
+                vec![Ok(sample_msg())],
+                &dest,
+                opts(),
+                ParquetSettings::default(),
+                threads,
+            )
+            .unwrap();
             assert_eq!((outcome.normal_count, outcome.error_count), (1, 0));
             assert_eq!(listing(&dir), ["out.parquet"], "threads={threads}");
             let _ = std::fs::remove_dir_all(&dir);
@@ -760,7 +806,9 @@ mod tests {
                 allow_partial: true,
                 ..opts()
             };
-            let outcome = write_parquet_threaded(msgs, &dest, opts, threads).unwrap();
+            let outcome =
+                write_parquet_threaded(msgs, &dest, opts, ParquetSettings::default(), threads)
+                    .unwrap();
             let partial = outcome.partial.unwrap();
             assert_eq!(partial.main_path, dir.join("out.parquet.partial"));
             assert_eq!(outcome.normal_count, 2);
@@ -785,7 +833,7 @@ mod tests {
                 sync_losses: 1,
             }),
         ];
-        assert!(write_parquet(msgs, &dest, opts()).is_err());
+        assert!(write_parquet(msgs, &dest, opts(), ParquetSettings::default()).is_err());
         assert_eq!(listing(&dir), Vec::<String>::new());
 
         std::fs::write(&dest, b"keep").unwrap();
@@ -793,10 +841,88 @@ mod tests {
             no_clobber: true,
             ..opts()
         };
-        let e = write_parquet(vec![Ok(sample_msg())], &dest, opts).unwrap_err();
+        let e = write_parquet(
+            vec![Ok(sample_msg())],
+            &dest,
+            opts,
+            ParquetSettings::default(),
+        )
+        .unwrap_err();
         assert!(matches!(e, MieError::ClobberRefused { .. }), "{e:?}");
         assert_eq!(std::fs::read(&dest).unwrap(), b"keep");
         assert_eq!(listing(&dir), ["out.parquet"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A row group holds `row_group_rows` records: the sink hands one to the encoder each
+    /// time that many are gathered, and the last, short one at the finish.
+    /// Requirements: L2-WRT-029
+    #[test]
+    fn row_groups_hold_the_configured_rows() {
+        for threads in [0, 1] {
+            thread::scope(|scope| {
+                let settings = ParquetSettings {
+                    row_group_rows: 10,
+                    ..ParquetSettings::default()
+                };
+                let scope = (threads > 0).then_some(scope);
+                let mut sink = Sink::new(Vec::new(), "mem".into(), settings, scope).unwrap();
+                for (i, m) in varied(25).iter().enumerate() {
+                    sink.push(m, TimeRender::doy()).unwrap();
+                    assert_eq!(sink.written, (i as u64 + 1) / 10 * 10, "after row {i}");
+                }
+                assert_eq!(sink.rows.len, 5);
+                assert_eq!(sink.finish().unwrap(), 25);
+            });
+        }
+        // 0 is refused by the configuration; a caller passing it gets one-row groups.
+        let settings = ParquetSettings {
+            row_group_rows: 0,
+            ..ParquetSettings::default()
+        };
+        let sink = Sink::<Vec<u8>>::new(Vec::new(), "mem".into(), settings, None).unwrap();
+        assert_eq!(sink.group_rows, 1);
+    }
+
+    /// Every compression writes a whole file, identical at every thread count, and each
+    /// writes different bytes -- the choice reaches the encoder.
+    /// Requirements: L2-WRT-029
+    #[test]
+    fn every_compression_writes_a_file() {
+        let msgs = varied(3_000);
+        let dir = scratch();
+        let mut by_codec = Vec::new();
+        for compression in ParquetCompression::ALL {
+            let settings = ParquetSettings {
+                compression,
+                row_group_rows: 1_000,
+            };
+            let mut files = Vec::new();
+            for threads in [0, 2] {
+                let dest = dir.join(format!("{}-{threads}.parquet", compression.as_str()));
+                let outcome = write_parquet_threaded(
+                    msgs.iter().cloned().map(Ok),
+                    &dest,
+                    opts(),
+                    settings,
+                    threads,
+                )
+                .unwrap();
+                assert_eq!(outcome.normal_count, 3_000);
+                files.push(std::fs::read(&dest).unwrap());
+            }
+            assert!(files[0].starts_with(b"PAR1") && files[0].ends_with(b"PAR1"));
+            assert!(
+                files[0] == files[1],
+                "{compression:?} differs by thread count"
+            );
+            by_codec.push(files.swap_remove(0));
+        }
+        for (i, a) in by_codec.iter().enumerate() {
+            for b in &by_codec[i + 1..] {
+                assert!(a != b, "two compressions wrote the same bytes");
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

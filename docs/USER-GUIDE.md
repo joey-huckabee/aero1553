@@ -643,11 +643,41 @@ than writing the CSV: about 2.5x the CSV decode's time on that recording.
 
 Things to know:
 
-- **Give `-o`.** A Parquet file is read from its end, so it is never written to standard
-  output; `--format parquet` without `-o` is a usage error (exit `4`). Reading a recording
-  from standard input (`decode -`) works as usual.
-- **Memory** is bounded by a row group of 65,536 records (about 30 MB, twice that while one
-  group is encoded and the next decoded), whatever the recording's size.
+- **Give `-o`.** `--format parquet` without `-o` is a usage error (exit `4`); see
+  [Why Parquet needs `-o`](#why-parquet-needs--o) below. Reading a recording from standard
+  input (`decode -`) works as usual.
+- **Compression** is Snappy unless you choose otherwise with `--parquet-compression`
+  (`output.parquet_compression`): `snappy`, `zstd`, `gzip` or `none`. Every choice holds the
+  same rows; only the size and the time to write it change. Measured on the 460,575-record
+  golden recording (4-CPU x86, default threads):
+
+  | `--parquet-compression` | File | Write time |
+  |---|---|---|
+  | `snappy` (default) | 8.2 MB | 0.42 s |
+  | `zstd` | 6.8 MB | 0.43 s |
+  | `gzip` | 6.5 MB | 0.79 s |
+  | `none` | 15.7 MB | 0.42 s |
+  | (the CSV, for scale) | 71.1 MB | 0.20 s |
+
+  Snappy is the default because every Parquet reader reads it, Impala's oldest included.
+  `zstd` is the better choice where your readers support it (current Impala, Hive, Spark,
+  pandas, DuckDB): about a sixth smaller, no slower to write.
+- **Row groups and memory.** Records are written in row groups of 65,536 unless you choose
+  otherwise with `--parquet-row-group-rows N` (`output.parquet_row_group_rows`). A row group
+  is the most the decoder holds in memory at once, so memory grows with `N` and not with the
+  recording: about 280 bytes a record, twice that while one group is encoded and the next
+  gathered. Measured peaks on the same recording:
+
+  | `--parquet-row-group-rows` | Peak memory, `--threads 0` | Peak memory, default threads | File |
+  |---|---|---|---|
+  | 65,536 (default) | 29 MiB | 57 MiB | 8.2 MB |
+  | 262,144 | 81 MiB | 123 MiB | 7.6 MB |
+  | 1,048,576 (the whole recording in one group) | 134 MiB | 134 MiB | 7.4 MB |
+
+  Larger groups make a slightly smaller file and suit tools that read whole groups; smaller
+  ones use less memory. **There is no upper limit**: any whole number from 1 up is accepted,
+  and a value too large for the machine's memory fails the way any out-of-memory process
+  does, part-way through. Size it to the machine.
 - **Threads.** With `--threads` above 0 (the default), each file's row groups are encoded on
   a thread of their own while the next is decoded; `--threads 0` does it all on one. The
   file is byte-identical either way.
@@ -655,6 +685,35 @@ Things to know:
   Impala) may refuse; current Impala and Hive read it. The file is Parquet format 1.0.
 - **The vendor diff stays a CSV job.** Parquet is for analysis; compare against DDC's own
   output with the CSV.
+
+#### Why Parquet needs `-o`
+
+A CSV can go to standard output (`decode rec.mie | head`); a Parquet file cannot, and
+`--format parquet` without `-o` stops before reading anything, with a usage error (exit
+`4`). Nothing in the format makes a pipe impossible -- the decoder refuses it on purpose,
+for three reasons:
+
+1. **A Parquet file is unreadable until its last bytes are written.** Its index -- where
+   each column of each row group starts, and the schema itself -- is a footer written after
+   the last row. A CSV is useful line by line: if a decode fails half-way, the rows already
+   sent down a pipe are good data. Half a Parquet file is not a shorter file; it is no file.
+   Sent to standard output, a failed run would leave the program reading the pipe with
+   bytes it cannot use and no way to know.
+2. **Written to a file, a failure leaves nothing behind.** With `-o`, the decoder writes to
+   a temporary file beside the destination and renames it into place only when the whole
+   decode has succeeded. A failed run leaves no output, never a broken one, and the
+   destination's previous contents stay untouched until the moment the new file is
+   complete. `--no-clobber`, `--allow-partial` (whose `.partial` is a complete, readable
+   Parquet file of the rows decoded before the sync loss) and `--separate-errors` (which
+   writes a second file) all rest on that.
+3. **It is binary.** Sent to a terminal by mistake, it is screens of noise.
+
+To feed Parquet to another program, write it to a file and hand over the path; most readers
+want a seekable file anyway, because they start at the footer:
+
+```bash
+aero1553 decode rec.mie --format parquet -o /tmp/rec.parquet && duckdb -c "SELECT count(*) FROM '/tmp/rec.parquet'"
+```
 
 ---
 
@@ -823,7 +882,7 @@ Both implementations produce byte-identical CSV, decode at broadly similar speed
 
 **Rule of thumb:** either CLI handles multi-GB recordings and **10M+ record** files without memory becoming a concern — the output is identical. Choose by ecosystem: the Rust CLI for a single self-contained binary, the Python CLI to stay inside a Python pipeline.
 
-**Parquet** (`--format parquet`) holds a row group of 65,536 records at a time, so its memory is bounded too, though larger than the CSV's: about 30 MB, or 60 MB while one row group is encoded and the next decoded. See [Parquet output](#parquet-output).
+**Parquet** (`--format parquet`) holds one row group at a time -- 65,536 records unless `--parquet-row-group-rows` says otherwise -- so its memory is bounded too, though larger than the CSV's: about 30 MB at the default, or 60 MB while one row group is encoded and the next decoded, and more with larger groups. See [Parquet output](#parquet-output).
 
 **Threads.** `decode` renders CSV rows on worker threads — 2 by default (1 on a two-core machine, none on a single core) — while reading, ordering and writing stay on one thread, so **the output is byte-identical whatever the count**. That makes a large decode about 1.3x–1.5x faster than rendering on one thread. `--threads N` (or `[output] threads`, `0`–`16`) changes it: `0` turns the threads off, for instance on a shared host, and more than about 4 gains nothing. See [`CLI-REFERENCE.md`](CLI-REFERENCE.md) and [`CONFIG-REFERENCE.md`](CONFIG-REFERENCE.md#threads).
 

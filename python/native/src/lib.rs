@@ -75,6 +75,10 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         aero1553::decode::DEFAULT_MUX_DELIMITER,
     )?;
     m.add("DEFAULT_MUX_FIELD", aero1553::decode::DEFAULT_MUX_FIELD)?;
+    m.add(
+        "DEFAULT_PARQUET_ROW_GROUP_ROWS",
+        aero1553::writer::DEFAULT_PARQUET_ROW_GROUP_ROWS,
+    )?;
     // A value read from the core crate, so importing the module proves the
     // extension links the decoder and not just PyO3.
     m.add(

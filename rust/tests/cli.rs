@@ -3031,3 +3031,98 @@ fn decode_format_parquet_separate_errors_writes_two_files() {
         "no errors file"
     );
 }
+
+/// `--parquet-compression` and `--parquet-row-group-rows`, from the CLI and from the config
+/// file: each choice writes a whole file, compression changes the bytes, and a bad value is
+/// a usage error (exit 4) on the CLI and a configuration error (exit 5) in the file.
+/// Requirements: L2-WRT-029, L2-CLI-011, L2-CFG-010
+#[cfg(feature = "parquet")]
+#[test]
+fn decode_parquet_compression_and_row_group_rows() {
+    let tmp = TempDir::new();
+    let input = tmp.write("rec.mie", &one_valid_record());
+    let decode = |extra: &[&str], name: &str| {
+        let output = tmp.path().join(name);
+        let mut argv: Vec<std::ffi::OsString> = vec!["decode".into(), input.clone().into()];
+        argv.extend(["--format", "parquet"].map(Into::into));
+        argv.extend(extra.iter().map(Into::into));
+        argv.extend(["-o".into(), output.clone().into_os_string()]);
+        let out = run(argv);
+        (exit_code(&out), std::fs::read(&output).unwrap_or_default())
+    };
+    let (code, snappy) = decode(&[], "default.parquet");
+    assert_eq!(code, 0);
+    assert!(is_parquet(&snappy));
+    let mut files = vec![snappy];
+    for name in ["zstd", "gzip", "none"] {
+        let (code, file) = decode(&["--parquet-compression", name], &format!("{name}.parquet"));
+        assert_eq!(code, 0, "{name}");
+        assert!(is_parquet(&file), "{name}");
+        assert!(!files.contains(&file), "{name} wrote another codec's bytes");
+        files.push(file);
+    }
+    let (code, file) = decode(&["--parquet-row-group-rows", "1"], "one.parquet");
+    assert_eq!(code, 0);
+    assert!(is_parquet(&file));
+    let (code, file) = decode(&["--parquet-row-group-rows=100000000"], "big.parquet");
+    assert_eq!(code, 0);
+    assert!(is_parquet(&file));
+
+    for bad in [
+        ["--parquet-compression", "lz4"],
+        ["--parquet-row-group-rows", "0"],
+    ] {
+        let (code, file) = decode(&bad, "bad.parquet");
+        assert_eq!(code, 4, "{bad:?}");
+        assert!(file.is_empty(), "{bad:?} wrote a file");
+    }
+
+    // The config file's keys, and a CLI flag over them.
+    let config = tmp.write(
+        "p.toml",
+        b"[output]\nformat = \"parquet\"\nparquet_compression = \"zstd\"\nparquet_row_group_rows = 1\n",
+    );
+    let from_config = tmp.path().join("config.parquet");
+    let out = run([
+        std::ffi::OsStr::new("--config"),
+        config.as_os_str(),
+        std::ffi::OsStr::new("decode"),
+        input.as_os_str(),
+        std::ffi::OsStr::new("-o"),
+        from_config.as_os_str(),
+    ]);
+    assert_eq!(exit_code(&out), 0);
+    assert_eq!(
+        std::fs::read(&from_config).unwrap(),
+        files[1],
+        "zstd from the config"
+    );
+    let overridden = tmp.path().join("override.parquet");
+    let out = run([
+        std::ffi::OsStr::new("--config"),
+        config.as_os_str(),
+        std::ffi::OsStr::new("decode"),
+        input.as_os_str(),
+        std::ffi::OsStr::new("--parquet-compression"),
+        std::ffi::OsStr::new("snappy"),
+        std::ffi::OsStr::new("-o"),
+        overridden.as_os_str(),
+    ]);
+    assert_eq!(exit_code(&out), 0);
+    assert_eq!(
+        std::fs::read(&overridden).unwrap(),
+        files[0],
+        "the CLI wins"
+    );
+
+    let config = tmp.write("bad.toml", b"[output]\nparquet_row_group_rows = 0\n");
+    let out = run([
+        std::ffi::OsStr::new("--config"),
+        config.as_os_str(),
+        std::ffi::OsStr::new("decode"),
+        input.as_os_str(),
+        std::ffi::OsStr::new("-o"),
+        tmp.path().join("x.parquet").as_os_str(),
+    ]);
+    assert_eq!(exit_code(&out), 5);
+}

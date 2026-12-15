@@ -1286,6 +1286,58 @@ class TestThreadsKey:
         assert cfg.with_overrides(threads=None).threads == 4
 
 
+class TestParquetKeys:
+    """`[output] parquet_compression` and `parquet_row_group_rows` (L2-WRT-029): the
+    Rust loader's values, surfaced on the Python config."""
+
+    @pytest.mark.requirement("L2-WRT-029")
+    def test_defaults(self, tmp_path: Path) -> None:
+        cfg_file = tmp_path / "c.toml"
+        cfg_file.write_text("[output]\nno_clobber = true\n")
+        for cfg in (load_config(cfg_file), DecoderConfig()):
+            assert cfg.parquet_compression == "snappy"
+            assert cfg.parquet_row_group_rows == 65_536
+
+    @pytest.mark.requirement("L2-WRT-029")
+    @pytest.mark.parametrize("name", ["snappy", "zstd", "gzip", "none"])
+    def test_parses_every_compression(self, tmp_path: Path, name: str) -> None:
+        cfg_file = tmp_path / "c.toml"
+        cfg_file.write_text(f'[output]\nparquet_compression = "{name}"\n')
+        assert load_config(cfg_file).parquet_compression == name
+
+    @pytest.mark.requirement("L2-WRT-029")
+    def test_row_group_rows_has_no_upper_limit(self, tmp_path: Path) -> None:
+        for value in (1, 10_000_000, 2**63 - 1):
+            cfg_file = tmp_path / "c.toml"
+            cfg_file.write_text(f"[output]\nparquet_row_group_rows = {value}\n")
+            assert load_config(cfg_file).parquet_row_group_rows == value
+
+    @pytest.mark.requirement("L2-WRT-029", "L2-CFG-010")
+    @pytest.mark.parametrize(
+        ("key", "bad"),
+        [
+            ("parquet_compression", '"lz4"'),
+            ("parquet_compression", "1"),
+            ("parquet_row_group_rows", "0"),
+            ("parquet_row_group_rows", "-1"),
+            ("parquet_row_group_rows", '"10"'),
+        ],
+    )
+    def test_rejects_bad_values(self, tmp_path: Path, key: str, bad: str) -> None:
+        cfg_file = tmp_path / "c.toml"
+        cfg_file.write_text(f"[output]\n{key} = {bad}\n")
+        with pytest.raises(ValueError, match=key):
+            load_config(cfg_file)
+
+    @pytest.mark.requirement("L2-WRT-029")
+    def test_override_replaces_and_absent_override_keeps(self) -> None:
+        cfg = DecoderConfig(parquet_compression="gzip", parquet_row_group_rows=9)
+        kept = cfg.with_overrides(parquet_compression=None, parquet_row_group_rows=None)
+        assert (kept.parquet_compression, kept.parquet_row_group_rows) == ("gzip", 9)
+        new = cfg.with_overrides(parquet_compression="zstd", parquet_row_group_rows=10**7)
+        assert (new.parquet_compression, new.parquet_row_group_rows) == ("zstd", 10**7)
+
+
 class TestDeltaScopeKey:
     """`[merge] delta_scope` (L2-MRG-005). Same names, default, and rejection
     behavior as the Rust loader (L3-WRT-004)."""

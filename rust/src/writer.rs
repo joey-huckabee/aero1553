@@ -34,9 +34,82 @@ use tablekit_csv::{
 #[cfg(feature = "parquet")]
 mod parquet;
 #[cfg(feature = "parquet")]
-pub use parquet::{PARQUET_ROW_GROUP_ROWS, write_parquet, write_parquet_split};
+pub use parquet::{write_parquet, write_parquet_split};
 #[cfg(feature = "parquet")]
 pub(crate) use parquet::{write_parquet_split_threaded, write_parquet_threaded};
+
+// -- Parquet settings (L2-WRT-029) ------------------------------------------
+//
+// Defined whatever the build, so a configuration that names them loads the same in a
+// CSV-only build; only writing Parquet needs the `parquet` feature.
+
+/// How a Parquet output's pages are compressed (`--parquet-compression`,
+/// `output.parquet_compression`, L2-WRT-029). The file's rows are the same whichever is chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ParquetCompression {
+    /// Snappy: Impala's default, and the most widely read. The default.
+    #[default]
+    Snappy,
+    /// Zstandard at its library's default level: smaller files, slower to write.
+    Zstd,
+    /// Gzip at its library's default level.
+    Gzip,
+    /// No compression.
+    None,
+}
+
+impl ParquetCompression {
+    /// Every choice, in the order the diagnostics and the help list them.
+    pub const ALL: [ParquetCompression; 4] = [Self::Snappy, Self::Zstd, Self::Gzip, Self::None];
+
+    /// The name `--parquet-compression` and `output.parquet_compression` take.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Snappy => "snappy",
+            Self::Zstd => "zstd",
+            Self::Gzip => "gzip",
+            Self::None => "none",
+        }
+    }
+
+    /// The choice named `name`, exactly as [`Self::as_str`] spells it.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.as_str() == name)
+    }
+
+    /// The names, comma-separated, for a diagnostic's "valid:" list.
+    #[must_use]
+    pub fn names() -> String {
+        Self::ALL.map(Self::as_str).join(", ")
+    }
+}
+
+/// Records in one Parquet row group unless `--parquet-row-group-rows` says otherwise: the
+/// most records a Parquet output holds in memory at once (L2-WRT-029). On the golden
+/// `a-large` recording, 65,536-row groups made a file 5% larger than 131,072-row groups at the
+/// same speed, with a peak of 28 MiB against 46 MiB (57 against 91 with the encoding thread).
+pub const DEFAULT_PARQUET_ROW_GROUP_ROWS: usize = 65_536;
+
+/// The settings a Parquet output takes beyond [`WriteOptions`] (L2-WRT-029).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParquetSettings {
+    /// How pages are compressed.
+    pub compression: ParquetCompression,
+    /// Records per row group, at least 1. There is no upper limit: memory grows with it,
+    /// and a value too large for the machine is the caller's to choose.
+    pub row_group_rows: usize,
+}
+
+impl Default for ParquetSettings {
+    fn default() -> Self {
+        Self {
+            compression: ParquetCompression::default(),
+            row_group_rows: DEFAULT_PARQUET_ROW_GROUP_ROWS,
+        }
+    }
+}
 
 // ── Path identity (L2-WRT-014) ────────────────────────────────────────
 

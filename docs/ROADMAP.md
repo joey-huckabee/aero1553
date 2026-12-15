@@ -70,7 +70,7 @@ tablekit could change, to raise there rather than here:
    `serde_derive`, `toml` 0.7 and `toml_edit` 0.19 into every Parquet writer -- and with
    them the second `syn` that `rust/deny.toml` has to skip.
 4. **Row groups by size, not by row count**, on tablekit's roadmap. aero1553 bounds
-   them by count (`PARQUET_ROW_GROUP_ROWS`), which is a fine memory cap but a coarse
+   them by count (`--parquet-row-group-rows`), which is a fine memory cap but a coarse
    size target.
 5. **A licence** (even a proprietary one) in tablekit's `Cargo.toml`, so dependents'
    licence gates can name it; aero1553's ignores unpublished crates today.

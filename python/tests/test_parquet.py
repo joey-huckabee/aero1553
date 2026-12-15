@@ -202,6 +202,9 @@ GOLDEN_OPTIONS = {
     "no-mux": ["--no-mux"],
     "filtered": ["--exclude-buses", "B"],
     "single-thread": ["--threads", "0"],
+    # No effect on the CSV; the Parquet must still be the CSV under each.
+    "zstd": ["--parquet-compression", "zstd"],
+    "small-row-groups": ["--parquet-row-group-rows", "100", "--parquet-compression", "none"],
 }
 
 
@@ -264,6 +267,45 @@ def test_null_exactly_where_the_csv_is_empty(tmp_path: Path, recordings: dict[st
         assert table.column(name).null_count == count, name
     assert 0 < table.column("WD02").null_count < table.num_rows
     assert 0 < table.column("ERROR").null_count < table.num_rows
+
+
+@pytest.mark.requirement("L2-WRT-029")
+@pytest.mark.parametrize(
+    ("name", "codec"),
+    [("snappy", "SNAPPY"), ("zstd", "ZSTD"), ("gzip", "GZIP"), ("none", "UNCOMPRESSED")],
+)
+def test_the_file_is_compressed_as_asked(
+    tmp_path: Path, recordings: dict[str, Path], name: str, codec: str
+) -> None:
+    """`--parquet-compression`: every column chunk carries the codec asked for, read from
+    the file's own metadata."""
+    output = tmp_path / "out.parquet"
+    argv = ["decode", str(recordings["a-small"]), "--format", "parquet", "-o", str(output)]
+    assert main([*argv, "--parquet-compression", name]) == 0
+    meta = pq.ParquetFile(output).metadata
+    codecs = {
+        meta.row_group(g).column(c).compression
+        for g in range(meta.num_row_groups)
+        for c in range(meta.num_columns)
+    }
+    assert codecs == {codec}
+
+
+@pytest.mark.requirement("L2-WRT-029")
+@pytest.mark.parametrize("rows", [100, 250, 10_000_000])
+def test_row_groups_hold_the_rows_asked_for(
+    tmp_path: Path, recordings: dict[str, Path], rows: int
+) -> None:
+    """`--parquet-row-group-rows`: every row group but the last holds exactly that many
+    records, the last the remainder -- and a value above the recording's size is one group."""
+    output = tmp_path / "out.parquet"
+    argv = ["decode", str(recordings["a-small"]), "--format", "parquet", "-o", str(output)]
+    assert main([*argv, "--parquet-row-group-rows", str(rows)]) == 0
+    meta = pq.ParquetFile(output).metadata
+    sizes = [meta.row_group(g).num_rows for g in range(meta.num_row_groups)]
+    full, rest = divmod(meta.num_rows, rows)
+    assert sizes == [rows] * full + ([rest] if rest else [])
+    assert meta.num_rows > 250
 
 
 @pytest.mark.requirement("L2-WRT-029")

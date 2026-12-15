@@ -98,6 +98,8 @@ pub fn load_config(py: Python<'_>, path: PathBuf) -> PyResult<Bound<'_, PyDict>>
     d.set_item("delta_scope", c.delta_scope as u8)?;
     d.set_item("max_sort_group", c.max_sort_group)?;
     d.set_item("threads", c.threads)?;
+    d.set_item("parquet_compression", c.parquet_compression.as_str())?;
+    d.set_item("parquet_row_group_rows", c.parquet_row_group_rows)?;
     Ok(d)
 }
 

@@ -121,6 +121,11 @@ DECODE OPTIONS:
   --format csv|parquet                  Output format (default csv). parquet
                                         writes the same columns, typed, and
                                         needs -o (L2-WRT-029)
+  --parquet-compression NAME            snappy (default), zstd, gzip or none.
+                                        Parquet only. L2-WRT-029.
+  --parquet-row-group-rows N            Records per Parquet row group (default
+                                        65536, at least 1, no upper limit).
+                                        Memory grows with N. L2-WRT-029.
   --no-mux                              Leave the MUX column empty
                                         (vendor-exact). Default: MUX is
                                         derived from the file name (L2-WRT-020)
@@ -233,6 +238,10 @@ struct DecodeArgs {
     standard_tick_rate_hz: Option<f64>,
     strict: Option<bool>,
     output_format: Option<String>,
+    /// `--parquet-compression <NAME>` (L2-WRT-029).
+    parquet_compression: Option<crate::writer::ParquetCompression>,
+    /// `--parquet-row-group-rows <N>` (L2-WRT-029): at least 1, no upper limit.
+    parquet_row_group_rows: Option<usize>,
     /// `--no-mux`: disable MUX-from-filename population (vendor-exact output).
     no_mux: bool,
     /// `--mux-delimiter <D>`: field separator for MUX extraction.
@@ -1157,6 +1166,16 @@ fn parse_decode(iter: &mut ArgIter<'_>) -> Result<DecodeArgs, ParseError> {
             "--format" => {
                 args.output_format = Some(parse_output_format_arg(&a.value("--format", iter)?)?);
             }
+            "--parquet-compression" => {
+                args.parquet_compression = Some(parse_parquet_compression(
+                    &a.value("--parquet-compression", iter)?,
+                )?);
+            }
+            "--parquet-row-group-rows" => {
+                args.parquet_row_group_rows = Some(parse_parquet_row_group_rows(
+                    &a.value("--parquet-row-group-rows", iter)?,
+                )?);
+            }
             "--mux-delimiter" => {
                 args.mux_delimiter = Some(parse_mux_delimiter(&a.value("--mux-delimiter", iter)?)?);
             }
@@ -1455,6 +1474,30 @@ fn parse_output_format_arg(s: &str) -> Result<String, String> {
     ))
 }
 
+/// `--parquet-compression` (L2-WRT-029): one of the names `output.parquet_compression` takes.
+fn parse_parquet_compression(s: &str) -> Result<crate::writer::ParquetCompression, String> {
+    crate::writer::ParquetCompression::from_name(s).ok_or_else(|| {
+        format!(
+            "invalid --parquet-compression: {}; valid: {}",
+            quote(s),
+            crate::writer::ParquetCompression::names()
+        )
+    })
+}
+
+/// `--parquet-row-group-rows` (L2-WRT-029): records per row group, at least 1. There is
+/// deliberately no upper limit -- memory grows with the value, and the operator chooses it.
+fn parse_parquet_row_group_rows(s: &str) -> Result<usize, String> {
+    let n: i64 = s
+        .trim_ascii()
+        .parse()
+        .map_err(|_| not_an_integer("--parquet-row-group-rows", s))?;
+    usize::try_from(n)
+        .ok()
+        .filter(|&rows| rows >= 1)
+        .ok_or_else(|| format!("invalid --parquet-row-group-rows: {n}; must be at least 1"))
+}
+
 /// L2-DEC-015: validate the `--detect-records` argument against the
 /// `[1, 32]` range pinned by `DETECT_RECORDS_MIN` / `DETECT_RECORDS_MAX`.
 /// The same range is checked at config-load time for the TOML form;
@@ -1746,6 +1789,8 @@ fn build_config_overrides(
             None
         },
         output_format: args.output_format.clone(),
+        parquet_compression: args.parquet_compression,
+        parquet_row_group_rows: args.parquet_row_group_rows,
         output_time_format: args.output_time_format,
         year: args.year,
         utc_offset_minutes: args.utc_offset_minutes,
@@ -2183,19 +2228,22 @@ where
     if cfg.output_format == "parquet"
         && let Some(out) = output
     {
+        let parquet = crate::writer::ParquetSettings {
+            compression: cfg.parquet_compression,
+            row_group_rows: cfg.parquet_row_group_rows,
+        };
         return if error_mode == ErrorMode::Separate {
-            crate::writer::write_parquet_split_threaded(messages, out, write_opts, threads).inspect(
-                |outcome| {
+            crate::writer::write_parquet_split_threaded(messages, out, write_opts, parquet, threads)
+                .inspect(|outcome| {
                     log_info!(
                         "wrote {} messages + {} errors to {}",
                         outcome.normal_count,
                         outcome.error_count,
                         crate::text::show(&out)
                     );
-                },
-            )
+                })
         } else {
-            crate::writer::write_parquet_threaded(messages, out, write_opts, threads)
+            crate::writer::write_parquet_threaded(messages, out, write_opts, parquet, threads)
         };
     }
     // Separate mode requires a file path; stdout in that case forces inline
@@ -2561,6 +2609,38 @@ mod tests {
             Err(ParseError::HelpRequested) => {}
             other => panic!("expected HelpRequested, got {other:?}"),
         }
+    }
+
+    /// `--parquet-compression` takes the four names exactly; `--parquet-row-group-rows` any
+    /// whole number from 1 up, with no upper limit.
+    /// Requirements: L2-WRT-029, L2-CLI-011
+    #[test]
+    fn parquet_flags_parse_their_values() {
+        use crate::writer::ParquetCompression;
+        for c in ParquetCompression::ALL {
+            assert_eq!(parse_parquet_compression(c.as_str()).unwrap(), c);
+        }
+        for bad in ["lz4", "Zstd", "", " snappy"] {
+            let err = parse_parquet_compression(bad).unwrap_err();
+            assert!(
+                err.contains("--parquet-compression") && err.contains("snappy, zstd, gzip, none"),
+                "got: {err}"
+            );
+        }
+        assert_eq!(parse_parquet_row_group_rows("1").unwrap(), 1);
+        assert_eq!(
+            parse_parquet_row_group_rows("9223372036854775807").unwrap() as u64,
+            i64::MAX.unsigned_abs()
+        );
+        for bad in ["0", "-5", "1.5", "lots", ""] {
+            let err = parse_parquet_row_group_rows(bad).unwrap_err();
+            assert!(err.contains("--parquet-row-group-rows"), "got: {err}");
+        }
+        assert!(
+            parse_parquet_row_group_rows("0")
+                .unwrap_err()
+                .contains("at least 1")
+        );
     }
 
     /// L1-EXIT-007: an unsupported `--format` is an invalid FLAG VALUE, so it
@@ -3119,6 +3199,8 @@ mod tests {
             ("--output", "out.csv"),
             ("--input-time-format", "irig"),
             ("--format", "csv"),
+            ("--parquet-compression", "zstd"),
+            ("--parquet-row-group-rows", "1000"),
             ("--detect-records", "4"),
             ("--lookahead-records", "2"),
             ("--standard-tick-rate-hz", "1000000"),

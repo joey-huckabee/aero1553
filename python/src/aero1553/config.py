@@ -271,6 +271,15 @@ class DecoderConfig:
     #: ``--threads``.
     threads: int | None = None
 
+    #: L2-WRT-029: how a Parquet output's pages are compressed: ``snappy`` (the
+    #: default), ``zstd``, ``gzip`` or ``none``. Set via
+    #: ``output.parquet_compression`` or ``--parquet-compression``. No effect on CSV.
+    parquet_compression: str = "snappy"
+    #: L2-WRT-029: records per Parquet row group, at least 1, with no upper limit
+    #: (memory grows with it). Set via ``output.parquet_row_group_rows`` or
+    #: ``--parquet-row-group-rows``. No effect on CSV.
+    parquet_row_group_rows: int = _native.DEFAULT_PARQUET_ROW_GROUP_ROWS
+
     def with_overrides(self, **kwargs: Any) -> DecoderConfig:
         """Return a new config with specified fields overridden.
 
@@ -308,6 +317,8 @@ class DecoderConfig:
             max_sort_group=self._override_present(kwargs, "max_sort_group"),
             delta_scope=self._override_present(kwargs, "delta_scope"),
             threads=self._override_present(kwargs, "threads"),
+            parquet_compression=self._override_present(kwargs, "parquet_compression"),
+            parquet_row_group_rows=self._override_present(kwargs, "parquet_row_group_rows"),
         )
         # L2-WRT-028: like --mux-value, a fixed-value override turns MUX on,
         # over a configured enabled = false.

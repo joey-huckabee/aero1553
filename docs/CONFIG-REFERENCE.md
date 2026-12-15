@@ -36,6 +36,8 @@ output_time_format = "doy"       # doy | iso | dom (how TIME_STAMP is WRITTEN)
 # year             = 2026        # 1..=9999; required by iso/dom, ignored by doy
 utc_offset         = "+00:00"    # Z | +HH:MM | -HH:MM (iso zone designator)
 # threads          = 2           # 0..=16 row-rendering threads (unset = min(cores-1, 2))
+parquet_compression    = "snappy" # snappy | zstd | gzip | none (Parquet only)
+parquet_row_group_rows = 65536    # records per Parquet row group, >= 1, no upper limit
 
 [mux]
 enabled   = true                 # populate MUX from the file name (--no-mux disables)
@@ -74,6 +76,8 @@ exclude_subaddresses = []        # array of integers in [0, 31]
 | `output.year` | int | unset | `--year` | L2-CFG-012, L2-WRT-026 |
 | `output.utc_offset` | string | `"+00:00"` | `--utc-offset` | L2-CFG-012, L2-WRT-025 |
 | `output.threads` | int | unset (`min(cores - 1, 2)`) | `--threads` | L2-WRT-027 |
+| `output.parquet_compression` | string | `"snappy"` | `--parquet-compression` | L2-WRT-029 |
+| `output.parquet_row_group_rows` | int | `65536` | `--parquet-row-group-rows` | L2-WRT-029 |
 | `mux.enabled` | bool | `true` | `--no-mux` (sets `false`) | L2-WRT-020 |
 | `mux.delimiter` | string | `"."` | `--mux-delimiter` | L2-WRT-020 |
 | `mux.field` | int | `4` | `--mux-field` | L2-WRT-020 |
@@ -292,7 +296,7 @@ aero1553 decode rec.mie -o out.csv --input-time-format standard --standard-tick-
 
 **Type:** string · **Default:** `"csv"` · **CLI:** `--format <name>`
 
-Output file format. `csv` is currently the only valid value. Reserved for future Parquet support (see [`ROADMAP.md`](ROADMAP.md)).
+Output file format: `csv` (the default) or `parquet`. `parquet` writes the same rows and columns as the CSV, typed, to an Apache Parquet file, and needs `-o` -- it is never written to standard output (`L2-WRT-029`; [`USER-GUIDE.md`](USER-GUIDE.md#why-parquet-needs--o) explains why). A build without the `parquet` Cargo feature accepts only `csv`, and says so. Its compression and row-group size are [`parquet_compression`](#parquet_compression) and [`parquet_row_group_rows`](#parquet_row_group_rows).
 
 A config-file value is validated at load time (exit `5`); a `--format` value on the CLI is validated at **parse** time and an unsupported value is a usage error (exit `4`), like any other invalid flag value.
 
@@ -405,6 +409,24 @@ How many worker threads render CSV rows (L2-WRT-027). Everything stateful — re
 At the default, a decode measured 1.27x–1.49x faster than without threads (a 21 MB recording, a 1 GiB recording, a 16-file merge, and a corrupt recording with `--separate-errors`). Memory stays constant: records go to the workers in batches of 2048 with at most two batches per worker in flight, and a recording shorter than one batch starts no threads at all.
 
 **Validation:** TOML integer only; out-of-range values are rejected at load time (exit `5`). An out-of-range `--threads` is a usage error (exit `4`), matching `--max-sort-group`.
+
+### `parquet_compression`
+
+**Type:** string · **Default:** `"snappy"` · **Values:** `snappy`, `zstd`, `gzip`, `none` · **CLI:** `--parquet-compression`
+
+How a Parquet output's pages are compressed (`L2-WRT-029`). The rows are the same whichever is chosen; only the file's size and the time to write it change. No effect on CSV output. Measured on the 460,575-record golden recording: `snappy` 8.2 MB, `zstd` 6.8 MB at the same speed, `gzip` 6.5 MB at about twice the time, `none` 15.7 MB. Snappy is the default because every Parquet reader reads it; prefer `zstd` where your readers support it. See [`USER-GUIDE.md`](USER-GUIDE.md#parquet-output).
+
+**Validation:** exact spelling, lower case; anything else is rejected at load time (exit `5`), and on the CLI is a usage error (exit `4`). Accepted, and inert, in a build without Parquet support.
+
+### `parquet_row_group_rows`
+
+**Type:** int · **Default:** `65536` · **Range:** `1` and up, **no upper limit** · **CLI:** `--parquet-row-group-rows`
+
+Records per Parquet row group (`L2-WRT-029`). A row group is the most a Parquet decode holds in memory at once, so memory grows with this value and not with the recording: about 280 bytes a record, twice that while one group is encoded and the next gathered (29 MiB / 57 MiB at the default, 81 MiB / 123 MiB at 262,144). Larger groups make a slightly smaller file. No effect on CSV output.
+
+There is deliberately no upper limit. A value too large for the machine's memory fails the way any out-of-memory process does, part-way through the decode, and -- the output being committed only on success -- leaves no file behind.
+
+**Validation:** TOML integer only; `0`, a negative number or a non-integer is rejected at load time (exit `5`), and on the CLI is a usage error (exit `4`).
 
 ---
 
