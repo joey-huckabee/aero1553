@@ -1,5 +1,5 @@
-# tablekit fix/profile-inside-crate (commit e7cc92a1cf4bdea220f2b25727c60cdc6273afc1), vendored by scripts/vendor-tablekit.py
-13d5df273de81fe0244da71a00c935365f88cdb4722937bc79d005e61d3e1487  Cargo.toml
+# tablekit v0.8.1 (commit 5fbb6b88e91d11163e00abff838d20123d6a2787), vendored by scripts/vendor-tablekit.py
+cc62519b7001f0429ce5a7bdd81f5e7dc535ecfad3a4f38228abe8b4d12f856b  Cargo.toml
 ca4b7a921317556dc15a6f2d64fe1d7accb57c671eac7286a3f9c32936884519  crates/tablekit-csv/Cargo.toml
 a577d3d3da11984488be2e6d546baa0ed2d09878fc0c64db06055e731fee5e84  crates/tablekit-csv/src/float.rs
 23c66b738313f74dc920c1c5e81a6b8d7ed986f6ff3a0db807126ee344c928b2  crates/tablekit-csv/src/lib.rs
