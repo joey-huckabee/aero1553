@@ -19,6 +19,13 @@ shared behavior) holds at any compatible version pair. See
 
 ## [Unreleased]
 
+## [5.12.0] — 2026-12-15
+
+Parquet output. It was planned as 6.0.0; the maintainer chose to ship it as a 5.x minor, since
+it changes nothing that exists: CSV output, every flag and every config key are as in 5.11.1,
+and `--no-default-features` still builds the CSV-only decoder. A default build now compiles C
+(`zstd-sys`) and so needs a C compiler.
+
 ### Added
 
 - **Parquet output: `decode --format parquet -o FILE`** (`L1-OUT-005`, `L2-WRT-029`), also
@@ -6921,7 +6928,8 @@ Both implementations ship from the same commit at v1.0.0.
 - The CHANGELOG starts here. Earlier history exists in `git log` but is
   not retroactively documented as separate entries.
 
-[Unreleased]: https://github.com/joey-huckabee/aero1553/compare/v5.11.1...HEAD
+[Unreleased]: https://github.com/joey-huckabee/aero1553/compare/v5.12.0...HEAD
+[5.12.0]: https://github.com/joey-huckabee/aero1553/compare/v5.11.1...v5.12.0
 [5.11.1]: https://github.com/joey-huckabee/aero1553/compare/v5.11.0...v5.11.1
 [5.11.0]: https://github.com/joey-huckabee/aero1553/compare/v5.10.1...v5.11.0
 [5.10.1]: https://github.com/joey-huckabee/aero1553/compare/v5.10.0...v5.10.1
