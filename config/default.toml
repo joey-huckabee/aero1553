@@ -295,17 +295,18 @@ format = "csv"
 # ──────────────────────────────────────────────────────────────────────────
 # Parquet compression (L2-WRT-029). Parquet output only; no effect on CSV.
 #
-#   snappy  -- the default: every Parquet reader reads it, old Impala too.
-#   zstd    -- about a sixth smaller than snappy and no slower to write;
-#              read by current Impala, Hive, Spark, pandas and DuckDB.
+#   zstd    -- the default: about a sixth smaller than snappy and no slower
+#              to write; read by current Impala, Hive, Spark, pandas, DuckDB.
+#   snappy  -- every Parquet reader reads it, old Impala too: choose it for
+#              a reader that refuses zstd.
 #   gzip    -- slightly smaller than zstd, about twice as slow to write.
 #   none    -- uncompressed, about twice snappy's size.
 #
 # Overridden by --parquet-compression.
 #
-# Default: "snappy"
+# Default: "zstd"
 # ──────────────────────────────────────────────────────────────────────────
-parquet_compression = "snappy"
+parquet_compression = "zstd"
 
 # ──────────────────────────────────────────────────────────────────────────
 # Parquet row-group size, in records (L2-WRT-029). Parquet output only.

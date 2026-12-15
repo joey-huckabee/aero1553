@@ -47,10 +47,11 @@ pub(crate) use parquet::{write_parquet_split_threaded, write_parquet_threaded};
 /// `output.parquet_compression`, L2-WRT-029). The file's rows are the same whichever is chosen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ParquetCompression {
-    /// Snappy: Impala's default, and the most widely read. The default.
-    #[default]
+    /// Snappy: Impala's own default, read by every Parquet reader, the oldest included.
     Snappy,
-    /// Zstandard at its library's default level: smaller files, slower to write.
+    /// Zstandard at its library's default level. The default: on the golden recording a
+    /// sixth smaller than Snappy at the same speed.
+    #[default]
     Zstd,
     /// Gzip at its library's default level.
     Gzip,

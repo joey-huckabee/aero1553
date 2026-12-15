@@ -164,7 +164,7 @@ pub struct DecoderConfig {
     /// via `output.threads = N` in TOML or `--threads N` on the CLI, validated
     /// against `[THREADS_MIN, THREADS_MAX]` at load time.
     pub threads: Option<usize>,
-    /// L2-WRT-029: how a Parquet output's pages are compressed. Default Snappy. Set via
+    /// L2-WRT-029: how a Parquet output's pages are compressed. Default zstd. Set via
     /// `output.parquet_compression` in TOML or `--parquet-compression` on the CLI; no
     /// effect on CSV output.
     pub parquet_compression: ParquetCompression,
@@ -202,7 +202,7 @@ impl Default for DecoderConfig {
             max_sort_group: DEFAULT_MAX_SORT_GROUP,
             max_collapse_survivors: DEFAULT_MAX_COLLAPSE_SURVIVORS,
             threads: None,
-            parquet_compression: ParquetCompression::Snappy,
+            parquet_compression: ParquetCompression::Zstd,
             parquet_row_group_rows: DEFAULT_PARQUET_ROW_GROUP_ROWS,
         }
     }
@@ -2310,13 +2310,13 @@ exclude_types = ["UNICORN"]
     }
 
     /// `output.parquet_compression` takes every name, and refuses anything else naming the
-    /// key and the choices; unset is Snappy.
+    /// key and the choices; unset is zstd.
     /// Requirements: L2-WRT-029, L2-CFG-010
     #[test]
     fn parses_parquet_compression() {
         assert_eq!(
             DecoderConfig::default().parquet_compression,
-            ParquetCompression::Snappy
+            ParquetCompression::Zstd
         );
         for c in ParquetCompression::ALL {
             let text = format!("[output]\nparquet_compression = \"{}\"\n", c.as_str());

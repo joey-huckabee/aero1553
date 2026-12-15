@@ -271,10 +271,10 @@ class DecoderConfig:
     #: ``--threads``.
     threads: int | None = None
 
-    #: L2-WRT-029: how a Parquet output's pages are compressed: ``snappy`` (the
-    #: default), ``zstd``, ``gzip`` or ``none``. Set via
+    #: L2-WRT-029: how a Parquet output's pages are compressed: ``zstd`` (the
+    #: default), ``snappy``, ``gzip`` or ``none``. Set via
     #: ``output.parquet_compression`` or ``--parquet-compression``. No effect on CSV.
-    parquet_compression: str = "snappy"
+    parquet_compression: str = "zstd"
     #: L2-WRT-029: records per Parquet row group, at least 1, with no upper limit
     #: (memory grows with it). Set via ``output.parquet_row_group_rows`` or
     #: ``--parquet-row-group-rows``. No effect on CSV.

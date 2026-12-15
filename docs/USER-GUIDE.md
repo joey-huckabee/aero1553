@@ -638,7 +638,7 @@ df[(df.RT == 15) & ((df.WD01 & 0x0400) != 0)]   # words are numbers: mask bits d
 ```
 
 It is much smaller than the CSV -- the 460,000-record golden recording is 71 MB as CSV and
-8 MB as Parquet, Snappy-compressed -- and is read without parsing. Writing it takes longer
+6.8 MB as Parquet, zstd-compressed -- and is read without parsing. Writing it takes longer
 than writing the CSV: about 2.5x the CSV decode's time on that recording.
 
 Things to know:
@@ -646,22 +646,23 @@ Things to know:
 - **Give `-o`.** `--format parquet` without `-o` is a usage error (exit `4`); see
   [Why Parquet needs `-o`](#why-parquet-needs--o) below. Reading a recording from standard
   input (`decode -`) works as usual.
-- **Compression** is Snappy unless you choose otherwise with `--parquet-compression`
-  (`output.parquet_compression`): `snappy`, `zstd`, `gzip` or `none`. Every choice holds the
+- **Compression** is Zstandard (`zstd`) unless you choose otherwise with
+  `--parquet-compression` (`output.parquet_compression`): `zstd`, `snappy`, `gzip` or `none`. Every choice holds the
   same rows; only the size and the time to write it change. Measured on the 460,575-record
   golden recording (4-CPU x86, default threads):
 
   | `--parquet-compression` | File | Write time |
   |---|---|---|
-  | `snappy` (default) | 8.2 MB | 0.42 s |
-  | `zstd` | 6.8 MB | 0.43 s |
+  | `zstd` (default) | 6.8 MB | 0.43 s |
+  | `snappy` | 8.2 MB | 0.42 s |
   | `gzip` | 6.5 MB | 0.79 s |
   | `none` | 15.7 MB | 0.42 s |
   | (the CSV, for scale) | 71.1 MB | 0.20 s |
 
-  Snappy is the default because every Parquet reader reads it, Impala's oldest included.
-  `zstd` is the better choice where your readers support it (current Impala, Hive, Spark,
-  pandas, DuckDB): about a sixth smaller, no slower to write.
+  `zstd` is the default: about a sixth smaller than Snappy and no slower to write, and read
+  by current Impala, Hive, Spark, pandas, PyArrow and DuckDB. **Choose `snappy` for an old
+  reader** -- Impala before zstd support (CDH 5 and early CDH 6), or any tool that refuses
+  the file with an unsupported-codec error: every Parquet reader reads Snappy.
 - **Row groups and memory.** Records are written in row groups of 65,536 unless you choose
   otherwise with `--parquet-row-group-rows N` (`output.parquet_row_group_rows`). A row group
   is the most the decoder holds in memory at once, so memory grows with `N` and not with the

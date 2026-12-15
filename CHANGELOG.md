@@ -34,12 +34,12 @@ shared behavior) holds at any compatible version pair. See
   why. Dictionary-encoded, in row groups of 65,536 records, so memory stays bounded
   whatever the recording's size; with `--threads` above 0 each file's row groups are
   encoded on a thread of their own while the next is decoded, and the file is
-  byte-identical at every count. On the golden 460,575-record recording it is 8.2 MB
+  byte-identical at every count. On the golden 460,575-record recording it is 6.8 MB
   against the CSV's 71.1 MB.
 - **`--parquet-compression snappy|zstd|gzip|none`** (`[output] parquet_compression`,
-  `L2-WRT-029`). Snappy stays the default, since every Parquet reader reads it; `zstd`
-  measured a sixth smaller (6.8 MB) at the same speed, `gzip` 6.5 MB at about twice the
-  time, `none` 15.7 MB.
+  `L2-WRT-029`). `zstd` is the default: it measured a sixth smaller than Snappy (6.8 MB
+  against 8.2) at the same speed; `snappy` is for a reader that refuses zstd (old Impala),
+  `gzip` 6.5 MB at about twice the time, `none` 15.7 MB.
 - **`--parquet-row-group-rows N`** (`[output] parquet_row_group_rows`, `L2-WRT-029`):
   records per row group, default 65,536, at least 1 and **no upper limit** -- memory grows
   with it (about 280 bytes a record, twice that with the encoding thread), and sizing it to

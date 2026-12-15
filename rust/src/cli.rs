@@ -121,7 +121,7 @@ DECODE OPTIONS:
   --format csv|parquet                  Output format (default csv). parquet
                                         writes the same columns, typed, and
                                         needs -o (L2-WRT-029)
-  --parquet-compression NAME            snappy (default), zstd, gzip or none.
+  --parquet-compression NAME            zstd (default), snappy, gzip or none.
                                         Parquet only. L2-WRT-029.
   --parquet-row-group-rows N            Records per Parquet row group (default
                                         65536, at least 1, no upper limit).

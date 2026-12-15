@@ -36,7 +36,7 @@ output_time_format = "doy"       # doy | iso | dom (how TIME_STAMP is WRITTEN)
 # year             = 2026        # 1..=9999; required by iso/dom, ignored by doy
 utc_offset         = "+00:00"    # Z | +HH:MM | -HH:MM (iso zone designator)
 # threads          = 2           # 0..=16 row-rendering threads (unset = min(cores-1, 2))
-parquet_compression    = "snappy" # snappy | zstd | gzip | none (Parquet only)
+parquet_compression    = "zstd"   # zstd | snappy | gzip | none (Parquet only)
 parquet_row_group_rows = 65536    # records per Parquet row group, >= 1, no upper limit
 
 [mux]
@@ -76,7 +76,7 @@ exclude_subaddresses = []        # array of integers in [0, 31]
 | `output.year` | int | unset | `--year` | L2-CFG-012, L2-WRT-026 |
 | `output.utc_offset` | string | `"+00:00"` | `--utc-offset` | L2-CFG-012, L2-WRT-025 |
 | `output.threads` | int | unset (`min(cores - 1, 2)`) | `--threads` | L2-WRT-027 |
-| `output.parquet_compression` | string | `"snappy"` | `--parquet-compression` | L2-WRT-029 |
+| `output.parquet_compression` | string | `"zstd"` | `--parquet-compression` | L2-WRT-029 |
 | `output.parquet_row_group_rows` | int | `65536` | `--parquet-row-group-rows` | L2-WRT-029 |
 | `mux.enabled` | bool | `true` | `--no-mux` (sets `false`) | L2-WRT-020 |
 | `mux.delimiter` | string | `"."` | `--mux-delimiter` | L2-WRT-020 |
@@ -412,9 +412,9 @@ At the default, a decode measured 1.27x–1.49x faster than without threads (a 2
 
 ### `parquet_compression`
 
-**Type:** string · **Default:** `"snappy"` · **Values:** `snappy`, `zstd`, `gzip`, `none` · **CLI:** `--parquet-compression`
+**Type:** string · **Default:** `"zstd"` · **Values:** `zstd`, `snappy`, `gzip`, `none` · **CLI:** `--parquet-compression`
 
-How a Parquet output's pages are compressed (`L2-WRT-029`). The rows are the same whichever is chosen; only the file's size and the time to write it change. No effect on CSV output. Measured on the 460,575-record golden recording: `snappy` 8.2 MB, `zstd` 6.8 MB at the same speed, `gzip` 6.5 MB at about twice the time, `none` 15.7 MB. Snappy is the default because every Parquet reader reads it; prefer `zstd` where your readers support it. See [`USER-GUIDE.md`](USER-GUIDE.md#parquet-output).
+How a Parquet output's pages are compressed (`L2-WRT-029`). The rows are the same whichever is chosen; only the file's size and the time to write it change. No effect on CSV output. Measured on the 460,575-record golden recording: `snappy` 8.2 MB, `zstd` 6.8 MB at the same speed, `gzip` 6.5 MB at about twice the time, `none` 15.7 MB. `zstd` is the default; choose `snappy` for a reader that refuses it (old Impala), since every Parquet reader reads Snappy. See [`USER-GUIDE.md`](USER-GUIDE.md#parquet-output).
 
 **Validation:** exact spelling, lower case; anything else is rejected at load time (exit `5`), and on the CLI is a usage error (exit `4`). Accepted, and inert, in a build without Parquet support.
 

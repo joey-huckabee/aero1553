@@ -3050,11 +3050,14 @@ fn decode_parquet_compression_and_row_group_rows() {
         let out = run(argv);
         (exit_code(&out), std::fs::read(&output).unwrap_or_default())
     };
-    let (code, snappy) = decode(&[], "default.parquet");
+    // The default is zstd: files[0].
+    let (code, zstd) = decode(&[], "default.parquet");
     assert_eq!(code, 0);
-    assert!(is_parquet(&snappy));
-    let mut files = vec![snappy];
-    for name in ["zstd", "gzip", "none"] {
+    assert!(is_parquet(&zstd));
+    let (_, named) = decode(&["--parquet-compression", "zstd"], "zstd.parquet");
+    assert_eq!(named, zstd, "the default is zstd");
+    let mut files = vec![zstd];
+    for name in ["snappy", "gzip", "none"] {
         let (code, file) = decode(&["--parquet-compression", name], &format!("{name}.parquet"));
         assert_eq!(code, 0, "{name}");
         assert!(is_parquet(&file), "{name}");
@@ -3080,7 +3083,7 @@ fn decode_parquet_compression_and_row_group_rows() {
     // The config file's keys, and a CLI flag over them.
     let config = tmp.write(
         "p.toml",
-        b"[output]\nformat = \"parquet\"\nparquet_compression = \"zstd\"\nparquet_row_group_rows = 1\n",
+        b"[output]\nformat = \"parquet\"\nparquet_compression = \"snappy\"\nparquet_row_group_rows = 1\n",
     );
     let from_config = tmp.path().join("config.parquet");
     let out = run([
@@ -3095,7 +3098,7 @@ fn decode_parquet_compression_and_row_group_rows() {
     assert_eq!(
         std::fs::read(&from_config).unwrap(),
         files[1],
-        "zstd from the config"
+        "snappy from the config"
     );
     let overridden = tmp.path().join("override.parquet");
     let out = run([
@@ -3104,7 +3107,7 @@ fn decode_parquet_compression_and_row_group_rows() {
         std::ffi::OsStr::new("decode"),
         input.as_os_str(),
         std::ffi::OsStr::new("--parquet-compression"),
-        std::ffi::OsStr::new("snappy"),
+        std::ffi::OsStr::new("zstd"),
         std::ffi::OsStr::new("-o"),
         overridden.as_os_str(),
     ]);

@@ -190,7 +190,7 @@ disk to CSV:
    **`writer/parquet.rs`** is `--format parquet` (L2-WRT-029, behind the `parquet` feature):
    the same 46 columns typed, an empty CSV cell a null, gathered into row groups
    (`--parquet-row-group-rows`, default 65,536) on the calling thread and encoded by
-   tablekit-parquet (`--parquet-compression`, default Snappy) -- on a thread of its own per
+   tablekit-parquet (`--parquet-compression`, default zstd) -- on a thread of its own per
    file when `--threads` is above 0. It commits through the CSV's `AtomicCsvFile` and commit
    helpers, so the two formats keep one set of destination rules.
 9. **`config.rs`**: hand-rolled TOML loader for our flat schema: sections and `key = value` with

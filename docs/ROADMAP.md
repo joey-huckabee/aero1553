@@ -26,7 +26,6 @@ checklist in `docs/MAINTAINER-GUIDE.md` section 11.
 
 | Version | Feature |
 |---------|---------|
-| 6.0 (major) | Apache Parquet output (`decode --format parquet`, `L2-WRT-029`) is implemented and waits under `[Unreleased]` for the 6.0.0 cut. What tablekit could still improve for it: [tablekit follow-ups](#tablekit-follow-ups). |
 | 6.x | Data-word decoder: engineering values from a site-supplied message definition, plus additional per-message-type CSVs, written through tablekit. See [Data-word decoder](#data-word-decoder-next-feature). |
 
 The maintainer decided on 2026-11-05 that the new output modes -- more CSVs and
@@ -34,8 +33,14 @@ Parquet -- come in a 6.x release built on tablekit
 (github.com/joey-huckabee/tablekit), the table writer shared by the FATMOPs
 tools. The CSV half arrived first, in 5.11.0: the vendor CSV's rows are written
 by tablekit's CSV writer, vendored in `third_party/tablekit` (`L3-RS-002`, see
-`CHANGELOG.md`). Parquet followed and makes 6.0 a major release because it
-brings the `parquet` crate and its C code into every default build. The data-word decoder
+`CHANGELOG.md`). Parquet followed in 5.12.0. It was planned as 6.0, a major
+release, because it brings the `parquet` crate and its C code into every default
+build; on 2026-12-15 the maintainer shipped it as a 5.x minor instead, because a
+major version could not be taken at the time. It changes no existing behavior --
+CSV output, every flag and every config key are as they were -- so no 5.x user is
+broken by it; the C compiler a default build now needs is the one cost, and
+`--no-default-features` still builds the 5.11 decoder. What tablekit could still
+improve for it: [tablekit follow-ups](#tablekit-follow-ups). The data-word decoder
 was 6.0 until 5.2.0, then 5.x as an additive minor; it is back in 6.x because
 its per-message-type CSVs are written through tablekit.
 

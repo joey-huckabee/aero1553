@@ -1295,7 +1295,7 @@ class TestParquetKeys:
         cfg_file = tmp_path / "c.toml"
         cfg_file.write_text("[output]\nno_clobber = true\n")
         for cfg in (load_config(cfg_file), DecoderConfig()):
-            assert cfg.parquet_compression == "snappy"
+            assert cfg.parquet_compression == "zstd"
             assert cfg.parquet_row_group_rows == 65_536
 
     @pytest.mark.requirement("L2-WRT-029")
