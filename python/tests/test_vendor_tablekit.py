@@ -61,8 +61,18 @@ def test_an_added_file_fails(copy: Path, capsys: pytest.CaptureFixture[str]) -> 
 
 
 @pytest.mark.requirement("L3-RS-002")
-def test_only_the_csv_crates_are_vendored() -> None:
+def test_only_the_writers_crates_are_vendored() -> None:
     crates = sorted(p.name for p in (vendor.DEST / "crates").iterdir())
-    assert crates == ["tablekit", "tablekit-csv"]
+    assert crates == ["tablekit", "tablekit-csv", "tablekit-parquet", "tablekit-profile"]
     manifest = (vendor.DEST / "Cargo.toml").read_text(encoding="utf-8")
-    assert "parquet" not in manifest and "tablekit-profile" not in manifest
+    # tablekit's SQL generator and its other workspace dependencies stay behind.
+    deps = manifest.split("[workspace.dependencies]", 1)[1].split("[workspace.lints", 1)[0]
+    names = sorted(line.split(" = ", 1)[0] for line in deps.splitlines() if " = " in line)
+    assert names == [
+        "itoa",
+        "parquet",
+        "tablekit",
+        "tablekit-csv",
+        "tablekit-profile",
+        "zmij",
+    ]

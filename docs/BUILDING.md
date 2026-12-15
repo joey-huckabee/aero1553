@@ -33,7 +33,7 @@ python3 scripts/offline-bundle.py ../aero1553-bundle --ref v5.11.1
 | In the bundle | What it is |
 |---|---|
 | `source/` | the repository at the ref |
-| `vendor/`, `.cargo/config.toml` | every crate the CLI, the Python extension and cargo-libc need, and the setting that makes Cargo use them and never the network. The CLI needs only `itoa` and `zmij` from crates.io; its CSV writer, tablekit's, is part of `source/` (`third_party/tablekit`). |
+| `vendor/`, `.cargo/config.toml` | every crate the CLI, the Python extension and cargo-libc need, and the setting that makes Cargo use them and never the network. The CLI's crates.io dependencies are `itoa` and `zmij` for its CSV writer and the `parquet` crate's tree for its Parquet writer; tablekit itself is part of `source/` (`third_party/tablekit`). |
 | `cargo-libc-<version>/` | cargo-libc's source, the version CI pins (Linux only) |
 | `wheels/` | maturin, the Python build tool, one wheel per platform |
 | `toolchains/` | the Rust standalone installers: `rust-<version>-x86_64-pc-windows-msvc.msi` and `rust-<version>-x86_64-unknown-linux-gnu.tar.xz` |

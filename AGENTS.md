@@ -7,8 +7,8 @@ own recording software, so a decoded file can be diffed against vendor output fo
 ## Layout
 
 ```
-rust/                 the decoder: one crate; its one dependency is tablekit-csv
-third_party/tablekit/ tablekit's CSV writer, vendored at a tag (scripts/vendor-tablekit.py)
+rust/                 the decoder: one crate; its dependencies are tablekit's writers
+third_party/tablekit/ tablekit's CSV and Parquet writers, vendored at a tag (scripts/vendor-tablekit.py)
   src/                the pipeline (see Architecture) and the CLI
   tests/              integration.rs (library API), cli.rs (spawns the built binary)
   benches/, examples/ the Rust half of the performance suite; synthetic-recording tools
@@ -187,6 +187,12 @@ disk to CSV:
    (library callers get `default_threads()`); the CLI passes a count through the crate-internal
    `*_threaded` variants, and a caller with its own destination -- the Python binding's
    text-stream output -- uses the public `CsvWriter::write_messages(messages, threads)`.
+   **`writer/parquet.rs`** is `--format parquet` (L2-WRT-029, behind the `parquet` feature):
+   the same 46 columns typed, an empty CSV cell a null, gathered into row groups
+   (`--parquet-row-group-rows`, default 65,536) on the calling thread and encoded by
+   tablekit-parquet (`--parquet-compression`, default zstd) -- on a thread of its own per
+   file when `--threads` is above 0. It commits through the CSV's `AtomicCsvFile` and commit
+   helpers, so the two formats keep one set of destination rules.
 9. **`config.rs`**: hand-rolled TOML loader for our flat schema: sections and `key = value` with
    strings, booleans, single-line arrays, and numbers in TOML 1.0's grammar (separators and
    `0x` / `0o` / `0b` since 5.9.0, L2-CFG-014). Produces `DecoderConfig`. Precedence: **CLI
@@ -272,10 +278,13 @@ be added without classifying it on both sides.
 
 ## Conventions worth preserving
 
-- **One dependency, vendored** (`L3-RS-002`). The crate's only dependency is tablekit-csv, the
-  maintainer's own CSV writer shared by the FATMOPs tools, which brings `itoa` and `zmij`. It
-  is vendored in `third_party/tablekit` at a tablekit tag, never fetched: tablekit is private,
-  and a vendored copy builds anywhere, offline included. Don't edit it there --
+- **One library, vendored** (`L3-RS-002`). The crate's dependencies are tablekit's, the
+  maintainer's own table writer shared by the FATMOPs tools: tablekit-csv, which brings `itoa`
+  and `zmij`, and -- behind the default `parquet` feature (`L3-RS-022`) -- tablekit-parquet,
+  which brings the `parquet` crate (no Arrow) and its codecs. `--no-default-features` is the
+  CSV-only decoder with tablekit-csv's dependencies alone; CI builds, tests and cargo-denies
+  both. tablekit is vendored in `third_party/tablekit` at a tablekit tag, never fetched:
+  tablekit is private, and a vendored copy builds anywhere, offline included. Don't edit it there --
   `scripts/vendor-tablekit.py check` (hygiene, CI) fails on any change; change tablekit
   upstream, tag it, and `update`. Adding any other crate requires justification: argument
   parsing, TOML, logging, error types and file input are hand-rolled by design, and the
@@ -288,7 +297,13 @@ be added without classifying it on both sides.
   silently change a decode result.
 - **Streaming CSV.** Rows must flow through a `Write` impl as they are produced. Do not
   introduce `Vec<MieMessage>` or `Vec<Row>` buffering in the writer; constant memory is the
-  design point.
+  design point. Parquet is columnar and cannot stream a row at a time; its bound is one row
+  group (`--parquet-row-group-rows`, default 65,536, deliberately uncapped: the
+  operator sizes it to the machine), never the file.
+- **A Parquet file is the CSV in another encoding** (`L1-OUT-005`, `L2-WRT-029`): same rows,
+  same columns, a null exactly where the CSV's cell is empty. A change to what the CSV writes
+  changes the Parquet file with it; `python/tests/test_parquet.py` compares the two cell by
+  cell over the conformance corpus and the golden recordings, read by PyArrow.
 - **N-record look-ahead in `sync.rs`** (default 2, configurable per L2-SYN-026). Don't remove
   it. Removing the look-ahead reintroduces false-positive resyncs.
 - **`DataWords` is fixed-capacity by design.** MIL-STD-1553B caps a single transaction at 32

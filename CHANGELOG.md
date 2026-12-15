@@ -19,6 +19,50 @@ shared behavior) holds at any compatible version pair. See
 
 ## [Unreleased]
 
+### Added
+
+- **Parquet output: `decode --format parquet -o FILE`** (`L1-OUT-005`, `L2-WRT-029`), also
+  `[output] format = "parquet"`. The file is the CSV in another encoding: the same 46
+  columns under the same names in the same order, the same rows in the same order, and each
+  cell the CSV's value, typed -- `RT` a 16-bit integer, the data, status, command and error
+  words 32-bit integers holding the 16-bit value (the CSV's hexadecimal read as a number),
+  `DELTA` a double at full precision, the rest text -- with a null exactly where the CSV's
+  cell is empty. Every option shapes it as it shapes the CSV, `--separate-errors` writes
+  `<stem>_errors.parquet`, and it is committed by the CSV's own rules (temp file,
+  `--no-clobber`, `.partial`, main before errors). Parquet is never written to standard
+  output: without `-o` it is a usage error (exit `4`), and `docs/USER-GUIDE.md` explains
+  why. Dictionary-encoded, in row groups of 65,536 records, so memory stays bounded
+  whatever the recording's size; with `--threads` above 0 each file's row groups are
+  encoded on a thread of their own while the next is decoded, and the file is
+  byte-identical at every count. On the golden 460,575-record recording it is 6.8 MB
+  against the CSV's 71.1 MB.
+- **`--parquet-compression snappy|zstd|gzip|none`** (`[output] parquet_compression`,
+  `L2-WRT-029`). `zstd` is the default: it measured a sixth smaller than Snappy (6.8 MB
+  against 8.2) at the same speed; `snappy` is for a reader that refuses zstd (old Impala),
+  `gzip` 6.5 MB at about twice the time, `none` 15.7 MB.
+- **`--parquet-row-group-rows N`** (`[output] parquet_row_group_rows`, `L2-WRT-029`):
+  records per row group, default 65,536, at least 1 and **no upper limit** -- memory grows
+  with it (about 280 bytes a record, twice that with the encoding thread), and sizing it to
+  the machine is the operator's call.
+- **tablekit 0.8.1, with its Parquet writer** (`L3-RS-002`, `L3-RS-022`).
+  `third_party/tablekit` now vendors `tablekit-parquet` and `tablekit-profile` (with
+  tablekit's Impala type profile) beside the CSV crates. 0.8.1 moves that profile inside
+  its crate: under 0.8.0 the Python sdist left it out and a wheel built from the sdist
+  failed; the CSV crates' code is unchanged
+  but for lint attributes and comments. Parquet sits behind a default `parquet` Cargo
+  feature, on in every release artifact: `--no-default-features` builds the CSV-only
+  decoder with exactly the dependencies 5.11 had. CI lints, tests, MSRV-checks and runs
+  `cargo deny` on both builds. `rust/deny.toml` allows the new tree's licences crate by
+  crate -- BSD for the Snappy and Zstandard codecs, Unicode-3.0 for `unicode-ident`, CC0
+  for `tiny-keccak` -- and skips the second `syn` (build time only), each with its reason.
+  A default build now compiles C (`zstd-sys`), so it needs a C compiler: GCC or Clang on
+  Linux, MSVC's on Windows.
+- **`python/tests/test_parquet.py`** reads every Parquet output back with PyArrow -- an
+  independent reader, not the parquet crate that wrote it -- and compares it with the CSV of
+  the same decode cell by cell: every conformance decode that writes a file (153 cases,
+  flags, configs and merges included) and every small golden recording under seven
+  options. `pyarrow` is a new development-only dependency for it.
+
 ## [5.11.1] — 2026-12-14
 
 ### Added

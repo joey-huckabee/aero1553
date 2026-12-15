@@ -34,7 +34,7 @@ use crate::sync::DEFAULT_LOOKAHEAD_RECORDS;
 use crate::text::{escape_bytes, quote, trim_ascii_blank};
 #[cfg(doc)]
 use crate::writer::default_threads;
-use crate::writer::{THREADS_MAX, THREADS_MIN};
+use crate::writer::{DEFAULT_PARQUET_ROW_GROUP_ROWS, ParquetCompression, THREADS_MAX, THREADS_MIN};
 
 /// L2-DEC-015 valid range for `decode.detect_records`. Values outside
 /// this range are rejected at config-load time with a clear error.
@@ -164,6 +164,14 @@ pub struct DecoderConfig {
     /// via `output.threads = N` in TOML or `--threads N` on the CLI, validated
     /// against `[THREADS_MIN, THREADS_MAX]` at load time.
     pub threads: Option<usize>,
+    /// L2-WRT-029: how a Parquet output's pages are compressed. Default zstd. Set via
+    /// `output.parquet_compression` in TOML or `--parquet-compression` on the CLI; no
+    /// effect on CSV output.
+    pub parquet_compression: ParquetCompression,
+    /// L2-WRT-029: records per Parquet row group, at least 1 and with no upper limit.
+    /// Default [`DEFAULT_PARQUET_ROW_GROUP_ROWS`]. Set via `output.parquet_row_group_rows`
+    /// in TOML or `--parquet-row-group-rows` on the CLI; no effect on CSV output.
+    pub parquet_row_group_rows: usize,
 }
 
 impl Default for DecoderConfig {
@@ -194,6 +202,8 @@ impl Default for DecoderConfig {
             max_sort_group: DEFAULT_MAX_SORT_GROUP,
             max_collapse_survivors: DEFAULT_MAX_COLLAPSE_SURVIVORS,
             threads: None,
+            parquet_compression: ParquetCompression::Zstd,
+            parquet_row_group_rows: DEFAULT_PARQUET_ROW_GROUP_ROWS,
         }
     }
 }
@@ -231,6 +241,8 @@ pub struct ConfigOverrides {
     pub max_sort_group: Option<usize>,
     pub max_collapse_survivors: Option<usize>,
     pub threads: Option<usize>,
+    pub parquet_compression: Option<ParquetCompression>,
+    pub parquet_row_group_rows: Option<usize>,
 
     pub exclude_types: Vec<u8>,
     pub exclude_rts: Vec<u8>,
@@ -288,6 +300,8 @@ impl DecoderConfig {
             max_sort_group,
             max_collapse_survivors,
             delta_scope,
+            parquet_compression,
+            parquet_row_group_rows,
         );
 
         // Stored as `Option<f64>`, so the value is re-wrapped rather than copied.
@@ -544,14 +558,34 @@ fn require_positive_finite(hz: f64, written: &str, key: &str) -> Result<f64, Con
     Ok(hz)
 }
 
-/// `[output]`: output format (only `csv` today, L2-CFG-010), no-clobber, the
-/// canonical-order run cap (L2-WRT-022) and the rendering threads (L2-WRT-027).
+/// The values `output.format` and `--format` accept: `csv`, and `parquet` in a build with the
+/// `parquet` feature (L2-WRT-029).
+pub(crate) const OUTPUT_FORMATS: &[&str] = if cfg!(feature = "parquet") {
+    &["csv", "parquet"]
+} else {
+    &["csv"]
+};
+
+/// The "valid:" list of an `output.format` / `--format` diagnostic. A build without Parquet
+/// says why `parquet` is missing, so the refusal is not read as a typo.
+pub(crate) fn output_formats_valid() -> String {
+    if cfg!(feature = "parquet") {
+        OUTPUT_FORMATS.join(", ")
+    } else {
+        "csv (this build has no Parquet support)".to_string()
+    }
+}
+
+/// `[output]`: output format (`csv`, or `parquet`, L2-WRT-029), no-clobber, the
+/// canonical-order run cap (L2-WRT-022), the rendering threads (L2-WRT-027) and the
+/// Parquet compression and row-group size (L2-WRT-029).
 fn apply_output_section(toml: &TomlDoc, cfg: &mut DecoderConfig) -> Result<(), ConfigError> {
     if let Some(fmt) = toml.get_string("output", "format")? {
-        if fmt != "csv" {
+        if !OUTPUT_FORMATS.contains(&fmt) {
             return Err(ConfigError(format!(
-                "Invalid output.format: {}. Valid: csv",
-                quote(fmt)
+                "Invalid output.format: {}. Valid: {}",
+                quote(fmt),
+                output_formats_valid()
             )));
         }
         cfg.output_format = fmt.to_string();
@@ -602,6 +636,28 @@ fn apply_output_section(toml: &TomlDoc, cfg: &mut DecoderConfig) -> Result<(), C
             _ => {
                 return Err(ConfigError(format!(
                     "Invalid output.threads: {n}. Valid range: [{THREADS_MIN}, {THREADS_MAX}]"
+                )));
+            }
+        }
+    }
+    // L2-WRT-029: Parquet compression and row-group size. Both load in a CSV-only build and
+    // have no effect on CSV output.
+    if let Some(name) = toml.get_string("output", "parquet_compression")? {
+        cfg.parquet_compression = ParquetCompression::from_name(name).ok_or_else(|| {
+            ConfigError(format!(
+                "Invalid output.parquet_compression: {}. Valid: {}",
+                quote(name),
+                ParquetCompression::names()
+            ))
+        })?;
+    }
+    // At least 1, and no upper limit: a large group costs memory the operator chose.
+    if let Some(n) = toml.get_int("output", "parquet_row_group_rows")? {
+        match usize::try_from(n) {
+            Ok(v) if v >= 1 => cfg.parquet_row_group_rows = v,
+            _ => {
+                return Err(ConfigError(format!(
+                    "Invalid output.parquet_row_group_rows: {n}. Must be at least 1"
                 )));
             }
         }
@@ -789,6 +845,8 @@ fn is_known_shared_key(section: &str, key: &str) -> bool {
             | ("output", "utc_offset")
             | ("output", "max_sort_group")
             | ("output", "threads")
+            | ("output", "parquet_compression")
+            | ("output", "parquet_row_group_rows")
             | ("mux", "enabled")
             | ("mux", "delimiter")
             | ("mux", "field")
@@ -2249,6 +2307,73 @@ exclude_types = ["UNICORN"]
         assert!(is_known_shared_key("output", "threads"));
         let unset = parse_into_config("[output]\nno_clobber = true\n").unwrap();
         assert_eq!(unset.threads, None);
+    }
+
+    /// `output.parquet_compression` takes every name, and refuses anything else naming the
+    /// key and the choices; unset is zstd.
+    /// Requirements: L2-WRT-029, L2-CFG-010
+    #[test]
+    fn parses_parquet_compression() {
+        assert_eq!(
+            DecoderConfig::default().parquet_compression,
+            ParquetCompression::Zstd
+        );
+        for c in ParquetCompression::ALL {
+            let text = format!("[output]\nparquet_compression = \"{}\"\n", c.as_str());
+            assert_eq!(parse_into_config(&text).unwrap().parquet_compression, c);
+        }
+        assert!(is_known_shared_key("output", "parquet_compression"));
+        for bad in ["\"lz4\"", "\"ZSTD\"", "\"\"", "1"] {
+            let text = format!("[output]\nparquet_compression = {bad}\n");
+            let err = parse_into_config(&text).unwrap_err();
+            assert!(err.0.contains("parquet_compression"), "{bad}: {:?}", err.0);
+        }
+        let err = parse_into_config("[output]\nparquet_compression = \"lz4\"\n").unwrap_err();
+        assert!(err.0.contains("snappy, zstd, gzip, none"), "{:?}", err.0);
+    }
+
+    /// `output.parquet_row_group_rows` is at least 1 with no upper limit; unset is the
+    /// default.
+    /// Requirements: L2-WRT-029, L2-CFG-010
+    #[test]
+    fn parses_parquet_row_group_rows_without_an_upper_limit() {
+        assert_eq!(
+            DecoderConfig::default().parquet_row_group_rows,
+            DEFAULT_PARQUET_ROW_GROUP_ROWS
+        );
+        for n in [1_i64, 65_536, 10_000_000, i64::MAX] {
+            let cfg =
+                parse_into_config(&format!("[output]\nparquet_row_group_rows = {n}\n")).unwrap();
+            assert_eq!(cfg.parquet_row_group_rows as u64, n.unsigned_abs());
+        }
+        assert!(is_known_shared_key("output", "parquet_row_group_rows"));
+        for bad in ["0", "-1", "true", "\"10\"", "1.5"] {
+            let text = format!("[output]\nparquet_row_group_rows = {bad}\n");
+            let err = parse_into_config(&text).unwrap_err();
+            assert!(
+                err.0.contains("parquet_row_group_rows"),
+                "{bad}: {:?}",
+                err.0
+            );
+        }
+    }
+
+    /// A CLI override replaces each configured Parquet setting; an absent one keeps it.
+    /// Requirements: L2-WRT-029
+    #[test]
+    fn parquet_overrides_replace_only_when_given() {
+        let text = "[output]\nparquet_compression = \"gzip\"\nparquet_row_group_rows = 9\n";
+        let cfg = parse_into_config(text).unwrap();
+        let kept = cfg.clone().with_overrides(ConfigOverrides::default());
+        assert_eq!(kept.parquet_compression, ParquetCompression::Gzip);
+        assert_eq!(kept.parquet_row_group_rows, 9);
+        let replaced = cfg.with_overrides(ConfigOverrides {
+            parquet_compression: Some(ParquetCompression::Zstd),
+            parquet_row_group_rows: Some(1_000_000),
+            ..ConfigOverrides::default()
+        });
+        assert_eq!(replaced.parquet_compression, ParquetCompression::Zstd);
+        assert_eq!(replaced.parquet_row_group_rows, 1_000_000);
     }
 
     /// Out of range, negative or not an integer is a load-time error naming

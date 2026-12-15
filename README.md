@@ -4,7 +4,7 @@
 
 Decoder for DDC MIL-STD-1553 MIE binary recording files.
 
-Aero1553 reads proprietary binary files produced by Data Device Corporation (DDC) MIL-STD-1553 PCI recording cards and outputs decoded messages in CSV format compatible with DDC's own recording software output.
+Aero1553 reads proprietary binary files produced by Data Device Corporation (DDC) MIL-STD-1553 PCI recording cards and outputs decoded messages in CSV format compatible with DDC's own recording software output, or as the same table in Apache Parquet.
 
 Aero1553 is maintained in two implementations:
 
@@ -42,6 +42,9 @@ shared by both implementations.
 ```bash
 # Decode to CSV
 aero1553 decode recording.mie -o decoded.csv
+
+# The same rows and columns, typed, as Apache Parquet (docs/USER-GUIDE.md)
+aero1553 decode recording.mie --format parquet -o decoded.parquet
 
 # Count messages (no CSV output)
 aero1553 count recording.mie
@@ -185,8 +188,8 @@ All 10 MIL-STD-1553 message formats plus SPURIOUS_DATA:
 ## Project Structure
 
 ```
-rust/                Rust crate (one dependency: tablekit's CSV writer, vendored) — see rust/README.md
-third_party/tablekit tablekit's CSV writer, vendored at a tag
+rust/                Rust crate (dependencies: tablekit's CSV and Parquet writers, vendored) — see rust/README.md
+third_party/tablekit tablekit's CSV and Parquet writers, vendored at a tag
 
 config/
 └── default.toml     Fully commented reference configuration

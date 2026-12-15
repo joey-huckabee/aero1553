@@ -36,9 +36,9 @@ path = "src/lib.rs"
 name = "aero1553"
 path = "src/bin/aero1553.rs"
 
-# No [dependencies]: argument parsing, CSV, TOML, logging, errors and file
-# input are hand-rolled on std (L3-RS-002). The reader streamed through
-# memmap2 until 5.0.0; positional reads measured within noise of the map.
+# Argument parsing, TOML, logging, errors and file input are hand-rolled on std
+# (L3-RS-002). The reader streamed through memmap2 until 5.0.0; positional reads
+# measured within noise of the map.
 [dependencies]
 # tablekit's CSV writer (L3-RS-002): the vendor CSV's rows are written through
 # tablekit-csv's row writer, so every FATMOPs tool's CSV comes from one library.
@@ -47,6 +47,17 @@ path = "src/bin/aero1553.rs"
 # included. Its own dependencies are itoa and zmij.
 tablekit = { path = "../third_party/tablekit/crates/tablekit", version = "0.6.0" }
 tablekit-csv = { path = "../third_party/tablekit/crates/tablekit-csv", version = "0.7.1" }
+# tablekit's Parquet writer (`decode --format parquet`, L2-WRT-029), vendored the
+# same way. It brings the `parquet` crate (without Arrow) and its codecs --
+# Snappy, gzip and Zstandard, the last compiled from C -- so it sits behind the
+# `parquet` feature: `--no-default-features` builds the CSV-only decoder with
+# just the dependencies above.
+tablekit-parquet = { path = "../third_party/tablekit/crates/tablekit-parquet", version = "0.8.0", optional = true }
+
+[features]
+default = ["parquet"]
+# Parquet output (L2-WRT-029). On by default and in every release artifact.
+parquet = ["dep:tablekit-parquet"]
 
 # Lint policy lives here so plain `cargo build` / `cargo clippy` enforce it, not
 # just the CI flags. All three pass clean today; they formalize practices the

@@ -50,7 +50,7 @@ below calls out where the two differ.
 | A standalone spurious row stamped later than a tie it follows | [§9](#row-order-l1-out-003) | Still right after the record it followed; that tie keeps arrival order |
 | A corrupt file whose timestamps all decode alike | [§9](#row-order-l1-out-003) | Run cap hit: arrival order + one WARN, no rows lost, exit 0 |
 | A need for byte-exact vendor row order | [§9](#row-order-l1-out-003) | `--max-sort-group 1 --no-mux` |
-| A choice of output layout | [§9 Output modes](#9-output-mode-scenarios) | Inline (default), separate errors file (`--separate-errors`), or stdout |
+| A choice of output layout | [§9 Output modes](#9-output-mode-scenarios) | Inline (default), separate errors file (`--separate-errors`), stdout, or Parquet (`--format parquet`) |
 | Records you want to keep or drop | [§10 Filters & MUX](#10-filter--mux-scenarios) | `--include-*` / `--exclude-*` |
 | Any exit code, explained | [§11 Exit codes](#11-exit-code-quick-reference) | 0–6 reference |
 
@@ -375,6 +375,7 @@ over-collapses. See [`USER-GUIDE.md`](USER-GUIDE.md) for worked examples.
 | **Inline** (default) | (nothing) | One CSV with every record; the `ERROR` / `ERROR_CODE` columns flag errored and spurious rows. Matches the vendor layout. |
 | **Separate** | `--separate-errors` | Clean rows → main CSV; error + spurious rows → `<stem>_errors.csv` (created only if such rows exist). |
 | **Stdout** | omit `-o` | Streams to stdout; forces inline mode (a stream can't be split). A consumer that closes early (`… \| head`) is fine — exit 0. There is no `-` filename convention: `-o -` writes a file literally named `-`. |
+| **Parquet** | `--format parquet -o FILE` | The same rows and columns in an Apache Parquet file, each column typed, a null wherever the CSV's cell is empty (`L2-WRT-029`). Works with every mode above but stdout: a Parquet file needs `-o` (without it, exit `4`). `--separate-errors` writes `<stem>_errors.parquet`. |
 | **From a pipe** | `-` as the input (`… \| aero1553 decode -`) | Reads the recording from standard input; the same output as the file gives, with `MUX` empty. `decode` and `count` only, and the only input (`L2-CLI-023`). |
 | **Count** | `count` subcommand | Just the integer message count on stdout; no CSV. |
 | **Dump** | `dump` subcommand | A hex view of the bytes for debugging; no CSV. |

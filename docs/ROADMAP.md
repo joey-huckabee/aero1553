@@ -26,16 +26,21 @@ checklist in `docs/MAINTAINER-GUIDE.md` section 11.
 
 | Version | Feature |
 |---------|---------|
-| 6.0 (major) | Apache Parquet output through tablekit, if it holds aero1553's performance. See [tablekit for Parquet (6.x)](#tablekit-for-parquet-6x). |
 | 6.x | Data-word decoder: engineering values from a site-supplied message definition, plus additional per-message-type CSVs, written through tablekit. See [Data-word decoder](#data-word-decoder-next-feature). |
 
 The maintainer decided on 2026-11-05 that the new output modes -- more CSVs and
 Parquet -- come in a 6.x release built on tablekit
 (github.com/joey-huckabee/tablekit), the table writer shared by the FATMOPs
-tools. The CSV half arrived first: the vendor CSV's rows are written by
-tablekit's CSV writer, vendored in `third_party/tablekit` (`L3-RS-002`, see
-`CHANGELOG.md`). Parquet stays a major release because it brings the `parquet`
-crate and its C code into every build that enables it. The data-word decoder
+tools. The CSV half arrived first, in 5.11.0: the vendor CSV's rows are written
+by tablekit's CSV writer, vendored in `third_party/tablekit` (`L3-RS-002`, see
+`CHANGELOG.md`). Parquet followed in 5.12.0. It was planned as 6.0, a major
+release, because it brings the `parquet` crate and its C code into every default
+build; on 2026-12-15 the maintainer shipped it as a 5.x minor instead, because a
+major version could not be taken at the time. It changes no existing behavior --
+CSV output, every flag and every config key are as they were -- so no 5.x user is
+broken by it; the C compiler a default build now needs is the one cost, and
+`--no-default-features` still builds the 5.11 decoder. What tablekit could still
+improve for it: [tablekit follow-ups](#tablekit-follow-ups). The data-word decoder
 was 6.0 until 5.2.0, then 5.x as an additive minor; it is back in 6.x because
 its per-message-type CSVs are written through tablekit.
 
@@ -48,52 +53,31 @@ the migration note for a flag rename and the one for a new output format have
 nothing to say to each other, and bundling them would have made both harder to
 read.
 
-## tablekit for Parquet (6.x)
+## tablekit follow-ups
 
-**Where it stands.** The vendor CSV is written through tablekit-csv's row writer,
-vendored at tablekit v0.7.1 (`L3-RS-002`). Parquet would come from
-`tablekit-parquet` the same way, with the conditions the CSV met:
+Parquet output came from `tablekit-parquet` 0.8.0 (tablekit 0.8.1), vendored with the CSV writer
+(`L3-RS-002`, `L3-RS-022`), with the conditions the CSV met: the CSV decode unchanged,
+memory bounded by a row group, the file identical at every `--threads` count. What
+tablekit could change, to raise there rather than here:
 
-- the existing decode byte-identical and no slower: `perf/run.py`'s gates and
-  `perf/baseline.py` against the last release on the 256 MiB cases, on CI x86;
-- memory constant in file size, as the CSV writer's is (`AGENTS.md`, "Streaming
-  CSV"), and output identical at every `--threads` count (`L2-WRT-027`).
-
-**What aero1553 must change to take it.**
-
-- **Supply-chain gate (`rust/deny.toml`).** Assessed with aero1553's own policy
-  on 2026-11-05, `tablekit-parquet` brings licences outside `MIT` /
-  `Apache-2.0` -- `BSD-3-Clause` (`snap`, `zstd-safe`, `zstd-sys`), `CC0-1.0`
-  (`tiny-keccak`), `Unicode-3.0` (`unicode-ident`) -- and duplicate versions
-  that `multiple-versions = "deny"` refuses: `syn` 2 and 3, `getrandom` 0.2 /
-  0.3 / 0.4, `r-efi`. Each needs an explicit allowance with its reason.
-- **Opt-in at build time.** Parquet behind a Cargo feature, so a build without
-  it keeps today's small dependency set and the gate checks only that. Whether
-  the release binaries enable it is a 6.0 decision.
-- **C code in the build.** `zstd-sys` compiles C. The SLES 12 SP5 binary
-  (cargo-libc, glibc 2.22, `scripts/sles-check.sh`) and the Windows exe (static
-  C runtime, `L3-RS-020`) must be re-proven with `scripts/compare-binaries.py`
-  and `scripts/pe-imports.py`, as for every build-method change.
-- **Vendoring.** `scripts/vendor-tablekit.py` vendors only the CSV crates today;
-  it would take `tablekit-parquet` and `tablekit-profile` too, and the offline
-  bundle would carry their crates.io dependencies.
-
-**Changes suggested to tablekit** (to raise there, not here):
-
-1. **`ParquetWriter::finish` should return the writer**, as `CsvWriter::finish`
-   does (`(W, u64)`). Today it drops `W`. aero1553 commits every output itself:
-   the final flush is part of the commit and is where disk-full is classified
-   (`L2-WRT-024`), and the move is non-replacing under `--no-clobber`
-   (`L2-WRT-023`). Without `W` back, a flush error is lost on drop.
-2. **Make `tablekit-profile` optional for `tablekit-parquet`, or compile the
-   built-in profile at build time.** `ParquetWriter::new` parses the built-in
-   TOML at run time, which brings `serde`, `serde_derive`, `toml` 0.7 and
-   `toml_edit` 0.19 (and with them the second `syn`) into every Parquet writer,
-   for a table that never changes.
-3. **Row groups by size, not by batch** -- on tablekit's roadmap. aero1553 needs
-   a stated memory cap for a Parquet row group, like `max_sort_group`, so the cap
-   must be tablekit's to enforce.
-4. **A licence** (even a proprietary one) in its `Cargo.toml`, so dependents'
+1. **Encoding speed.** Writing Parquet costs about 2.5x the CSV decode on the golden
+   `a-large` recording (0.43 s against 0.17 s, 4-CPU x86). About half the time is
+   tablekit's `write_column` and the parquet crate's encoders, one column after another:
+   `write_column` builds a definition-level vector and a converted value vector per
+   column, and copies each text value into a `ByteArray` of its own. Encoding a row
+   group's columns in parallel, and borrowing text instead of copying it, would let
+   aero1553 use more than one encoding thread per file.
+2. **`ParquetWriter::finish` should return the writer**, as `CsvWriter::finish` does.
+   aero1553 works around it by handing tablekit `&mut AtomicCsvFile`, so it keeps the
+   final flush and the commit (`L2-WRT-024`), but every other caller loses `W`.
+3. **Compile the built-in profile at build time, or make `tablekit-profile` optional.**
+   `ParquetWriter::new` parses the built-in TOML at run time, which brings `serde`,
+   `serde_derive`, `toml` 0.7 and `toml_edit` 0.19 into every Parquet writer -- and with
+   them the second `syn` that `rust/deny.toml` has to skip.
+4. **Row groups by size, not by row count**, on tablekit's roadmap. aero1553 bounds
+   them by count (`--parquet-row-group-rows`), which is a fine memory cap but a coarse
+   size target.
+5. **A licence** (even a proprietary one) in tablekit's `Cargo.toml`, so dependents'
    licence gates can name it; aero1553's ignores unpublished crates today.
 
 ## Data-word decoder (next feature)

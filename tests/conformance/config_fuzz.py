@@ -69,6 +69,8 @@ _KEYS = [
     "no_clobber",
     "max_sort_group",
     "threads",
+    "parquet_compression",
+    "parquet_row_group_rows",
     "max_collapse_survivors",
     "collapse_window_us",
     "delta_scope",

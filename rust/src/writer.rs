@@ -31,6 +31,87 @@ use tablekit_csv::{
     CellFormat, CsvFormat, CsvOptions, LineEnding, TextBuilder, UnguardedRowWriter,
 };
 
+#[cfg(feature = "parquet")]
+mod parquet;
+#[cfg(feature = "parquet")]
+pub use parquet::{write_parquet, write_parquet_split};
+#[cfg(feature = "parquet")]
+pub(crate) use parquet::{write_parquet_split_threaded, write_parquet_threaded};
+
+// -- Parquet settings (L2-WRT-029) ------------------------------------------
+//
+// Defined whatever the build, so a configuration that names them loads the same in a
+// CSV-only build; only writing Parquet needs the `parquet` feature.
+
+/// How a Parquet output's pages are compressed (`--parquet-compression`,
+/// `output.parquet_compression`, L2-WRT-029). The file's rows are the same whichever is chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ParquetCompression {
+    /// Snappy: Impala's own default, read by every Parquet reader, the oldest included.
+    Snappy,
+    /// Zstandard at its library's default level. The default: on the golden recording a
+    /// sixth smaller than Snappy at the same speed.
+    #[default]
+    Zstd,
+    /// Gzip at its library's default level.
+    Gzip,
+    /// No compression.
+    None,
+}
+
+impl ParquetCompression {
+    /// Every choice, in the order the diagnostics and the help list them.
+    pub const ALL: [ParquetCompression; 4] = [Self::Snappy, Self::Zstd, Self::Gzip, Self::None];
+
+    /// The name `--parquet-compression` and `output.parquet_compression` take.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Snappy => "snappy",
+            Self::Zstd => "zstd",
+            Self::Gzip => "gzip",
+            Self::None => "none",
+        }
+    }
+
+    /// The choice named `name`, exactly as [`Self::as_str`] spells it.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.as_str() == name)
+    }
+
+    /// The names, comma-separated, for a diagnostic's "valid:" list.
+    #[must_use]
+    pub fn names() -> String {
+        Self::ALL.map(Self::as_str).join(", ")
+    }
+}
+
+/// Records in one Parquet row group unless `--parquet-row-group-rows` says otherwise: the
+/// most records a Parquet output holds in memory at once (L2-WRT-029). On the golden
+/// `a-large` recording, 65,536-row groups made a file 5% larger than 131,072-row groups at the
+/// same speed, with a peak of 28 MiB against 46 MiB (57 against 91 with the encoding thread).
+pub const DEFAULT_PARQUET_ROW_GROUP_ROWS: usize = 65_536;
+
+/// The settings a Parquet output takes beyond [`WriteOptions`] (L2-WRT-029).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParquetSettings {
+    /// How pages are compressed.
+    pub compression: ParquetCompression,
+    /// Records per row group, at least 1. There is no upper limit: memory grows with it,
+    /// and a value too large for the machine is the caller's to choose.
+    pub row_group_rows: usize,
+}
+
+impl Default for ParquetSettings {
+    fn default() -> Self {
+        Self {
+            compression: ParquetCompression::default(),
+            row_group_rows: DEFAULT_PARQUET_ROW_GROUP_ROWS,
+        }
+    }
+}
+
 // ── Path identity (L2-WRT-014) ────────────────────────────────────────
 
 /// Test whether `input` and `output` resolve to the same file.
@@ -617,15 +698,12 @@ fn describe_calendar_error(err: CalendarError, file_offset: u64) -> String {
 /// ~30 rows: 422,088 of them for a 16-file merge, most of its kernel time.
 const OUTPUT_BUFFER: usize = 256 * 1024;
 
-/// The 46 columns as tablekit writes them (L3-RS-002): the header's names, the vendor's
-/// hexadecimal words and six-decimal `DELTA` as cell formats, LF line endings. Only the rows
-/// go through it; [`CSV_HEADER`] is still written as is.
-#[expect(
-    clippy::expect_used,
-    reason = "built from constants only, so it cannot fail at run time; vendor_format_builds proves it"
-)]
-static VENDOR_FORMAT: LazyLock<CsvFormat> = LazyLock::new(|| {
-    let fields = CSV_HEADER
+/// The 46 output columns as tablekit types them: [`CSV_HEADER`]'s names, in its order. The CSV
+/// and the Parquet output share them (L2-WRT-029): `RT` is a `U8`, `DELTA` an `F64`, the
+/// 16-bit words (`WD01`..`WD32`, `STAT`, `CMD`, `ERROR_CODE`) `U16`s, and the rest text. The
+/// CSV writes the words in hexadecimal; Parquet stores them as numbers.
+fn output_fields() -> Vec<Field> {
+    CSV_HEADER
         .trim_end()
         .split(',')
         .map(|name| Field {
@@ -638,7 +716,18 @@ static VENDOR_FORMAT: LazyLock<CsvFormat> = LazyLock::new(|| {
                 _ => DataType::Text,
             },
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+/// The 46 columns as tablekit writes them (L3-RS-002): the header's names, the vendor's
+/// hexadecimal words and six-decimal `DELTA` as cell formats, LF line endings. Only the rows
+/// go through it; [`CSV_HEADER`] is still written as is.
+#[expect(
+    clippy::expect_used,
+    reason = "built from constants only, so it cannot fail at run time; vendor_format_builds proves it"
+)]
+static VENDOR_FORMAT: LazyLock<CsvFormat> = LazyLock::new(|| {
+    let fields = output_fields();
     let cell_formats = fields
         .iter()
         .filter_map(|f| match f.data_type {
@@ -994,52 +1083,11 @@ where
                 let streamed = render_all(messages, opts.time_render, false, threads, |block| {
                     writer.write_rendered(&block.main, block.main_rows)
                 });
-                let partial_info = match streamed {
-                    Ok(()) => None,
-                    Err(e) => match PartialStop::of(&e) {
-                        Some(stop) if opts.allow_partial => Some(stop),
-                        _ => return Err(e),
-                    },
-                };
+                let partial_info = partial_or_fail(streamed, opts.allow_partial)?;
                 let n = writer.finish()?;
                 (n, partial_info)
             };
-
-            match partial_info {
-                None => {
-                    atomic.commit()?;
-                    log_info!("wrote {} rows to {}", count, crate::text::show(&path));
-                    Ok(WriteOutcome {
-                        normal_count: count,
-                        error_count: 0,
-                        partial: None,
-                    })
-                }
-                Some(stop) => {
-                    let partial_path = atomic.commit_partial()?;
-                    log_warn!(
-                        "{}; wrote {} rows to {} (--allow-partial)",
-                        stop.reason,
-                        count,
-                        crate::text::show(&partial_path)
-                    );
-                    let PartialStop {
-                        offset,
-                        sync_losses,
-                        ..
-                    } = stop;
-                    Ok(WriteOutcome {
-                        normal_count: count,
-                        error_count: 0,
-                        partial: Some(PartialCommit {
-                            main_path: partial_path,
-                            errors_path: None,
-                            offset,
-                            sync_losses,
-                        }),
-                    })
-                }
-            }
+            commit_single_output(atomic, path, count, partial_info)
         }
         None => {
             let stdout = std::io::stdout();
@@ -1131,13 +1179,7 @@ where
             }
             Ok(())
         });
-        let partial_info = match streamed {
-            Ok(()) => None,
-            Err(e) => match PartialStop::of(&e) {
-                Some(stop) if opts.allow_partial => Some(stop),
-                _ => return Err(e),
-            },
-        };
+        let partial_info = partial_or_fail(streamed, opts.allow_partial)?;
 
         // Flush both CsvWriters before commit; dropping `main` releases its
         // borrow of `main_atomic`.
@@ -1164,6 +1206,66 @@ where
         },
         partial_info,
     )
+}
+
+/// The end of a stream for a writer: `Ok(None)` when it ran to its end, `Ok(Some(stop))` when
+/// `--allow-partial` turns its error into a `.partial` commit (L2-WRT-016), and the error
+/// itself otherwise.
+fn partial_or_fail(streamed: MieResult<()>, allow_partial: bool) -> MieResult<Option<PartialStop>> {
+    match streamed {
+        Ok(()) => Ok(None),
+        Err(e) => match PartialStop::of(&e) {
+            Some(stop) if allow_partial => Ok(Some(stop)),
+            _ => Err(e),
+        },
+    }
+}
+
+/// Commit a single output file whose `count` rows are written and flushed: over its
+/// destination, or as `<destination>.partial` when `partial_info` says an `--allow-partial`
+/// run stopped early (L2-WRT-016). Shared by the CSV and Parquet writers, so the two commit
+/// alike.
+fn commit_single_output(
+    atomic: AtomicCsvFile,
+    path: &Path,
+    count: u64,
+    partial_info: Option<PartialStop>,
+) -> MieResult<WriteOutcome> {
+    match partial_info {
+        None => {
+            atomic.commit()?;
+            log_info!("wrote {} rows to {}", count, crate::text::show(&path));
+            Ok(WriteOutcome {
+                normal_count: count,
+                error_count: 0,
+                partial: None,
+            })
+        }
+        Some(stop) => {
+            let partial_path = atomic.commit_partial()?;
+            log_warn!(
+                "{}; wrote {} rows to {} (--allow-partial)",
+                stop.reason,
+                count,
+                crate::text::show(&partial_path)
+            );
+            let PartialStop {
+                offset,
+                sync_losses,
+                ..
+            } = stop;
+            Ok(WriteOutcome {
+                normal_count: count,
+                error_count: 0,
+                partial: Some(PartialCommit {
+                    main_path: partial_path,
+                    errors_path: None,
+                    offset,
+                    sync_losses,
+                }),
+            })
+        }
+    }
 }
 
 /// The two atomic files plus their row counts, threaded into
@@ -1553,7 +1655,7 @@ mod tests {
         clippy::unreadable_literal,
         reason = "the fixture value is asserted verbatim as CSV text below (`,A,0.123456,`); digit separators here would break that correspondence"
     )]
-    fn sample_msg() -> MieMessage {
+    pub(super) fn sample_msg() -> MieMessage {
         MieMessage {
             timestamp: Timestamp::Irig(IrigTimestamp {
                 day: 10,
@@ -1582,7 +1684,7 @@ mod tests {
     }
 
     /// A message that routes to the errors file (`error_label() == "ERROR"`).
-    fn error_msg() -> MieMessage {
+    pub(super) fn error_msg() -> MieMessage {
         let mut m = sample_msg();
         m.type_word = TypeWord::from_raw(m.type_word.raw() | 1 << 14);
         m.optional_words.set_error_word(None);

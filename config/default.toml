@@ -278,14 +278,52 @@ exclude_subaddresses = []
 # ──────────────────────────────────────────────────────────────────────────
 # Output format settings.
 #
-# These settings control CSV output behavior. Future versions will add
-# support for Parquet (v4.0) and decoded data word CSVs (v3.0).
+# These settings control the output: its format, overwrite protection, row
+# order, timestamp rendering, threads, and the Parquet file's compression and
+# row-group size.
 # ──────────────────────────────────────────────────────────────────────────
 
 # Output file format.
-# Options: csv (more formats in future versions)
+# Options: csv, parquet
+#   csv      the 46-column vendor CSV
+#   parquet  the same rows and columns, typed, in an Apache Parquet file:
+#            words as integers, DELTA as a double, an empty CSV cell as a
+#            null. Written to a file only (needs -o). L2-WRT-029.
 # Default: "csv"
 format = "csv"
+
+# ──────────────────────────────────────────────────────────────────────────
+# Parquet compression (L2-WRT-029). Parquet output only; no effect on CSV.
+#
+#   zstd    -- the default: about a sixth smaller than snappy and no slower
+#              to write; read by current Impala, Hive, Spark, pandas, DuckDB.
+#   snappy  -- every Parquet reader reads it, old Impala too: choose it for
+#              a reader that refuses zstd.
+#   gzip    -- slightly smaller than zstd, about twice as slow to write.
+#   none    -- uncompressed, about twice snappy's size.
+#
+# Overridden by --parquet-compression.
+#
+# Default: "zstd"
+# ──────────────────────────────────────────────────────────────────────────
+parquet_compression = "zstd"
+
+# ──────────────────────────────────────────────────────────────────────────
+# Parquet row-group size, in records (L2-WRT-029). Parquet output only.
+#
+# A row group is the most the decoder holds in memory at once: about 280
+# bytes a record, twice that while one group is encoded and the next
+# gathered (about 30 MB / 60 MB at the default). Larger groups make a
+# slightly smaller file and use more memory.
+#
+# At least 1, and NO upper limit: a value too large for the machine fails
+# the way any out-of-memory process does. Size it to the machine.
+#
+# Overridden by --parquet-row-group-rows.
+#
+# Default: 65536
+# ──────────────────────────────────────────────────────────────────────────
+parquet_row_group_rows = 65536
 
 # ──────────────────────────────────────────────────────────────────────────
 # Overwrite protection.

@@ -66,6 +66,14 @@ jobs:
         working-directory: rust
         run: cargo test --locked --all-targets
 
+      - name: Clippy and tests without Parquet (L3-RS-022)
+        # The CSV-only decoder, `--no-default-features`: its own build, so it
+        # must compile, lint clean and pass on its own.
+        working-directory: rust
+        run: |
+          cargo clippy --locked --all-targets --no-default-features -- -D warnings
+          cargo test --locked --all-targets --no-default-features
+
       - name: Run Rust doctests
         # `--all-targets` above skips doctests, so run them explicitly. This
         # compiles the README library example (included via include_str! in
@@ -391,7 +399,9 @@ jobs:
 
       - name: Check on MSRV (1.88)
         working-directory: rust
-        run: cargo check --locked --all-targets
+        run: |
+          cargo check --locked --all-targets
+          cargo check --locked --all-targets --no-default-features
 
   cargo-deny:
     name: Rust supply chain (cargo-deny)
@@ -409,6 +419,15 @@ jobs:
         with:
           manifest-path: rust/Cargo.toml
           command: check
+
+      - name: Run cargo-deny without Parquet (L3-RS-022)
+        # The CSV-only build's tree on its own, so a dependency it gains is
+        # judged as that build's, not hidden among Parquet's.
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: rust/Cargo.toml
+          command: check
+          arguments: --no-default-features
 
   python:
     name: Python ${{ matrix.python-version }} (${{ matrix.os }})
