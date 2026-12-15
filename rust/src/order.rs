@@ -281,6 +281,12 @@ where
 {
     type Item = Result<MieMessage, E>;
 
+    // Forced: since `decode --format parquet` became a second caller, LLVM
+    // stopped inlining this stage into the CSV writer's batch loop, +1% instructions
+    // per CSV decode (perf stat, 743k records). Forcing it puts every CSV case at or
+    // below 5.11.1. Measure with `perf stat -e instructions` before removing it.
+    #[expect(clippy::inline_always, reason = "measured; see the comment above")]
+    #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             // Drain anything already ordered before touching the inner stream.

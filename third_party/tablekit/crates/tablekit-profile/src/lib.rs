@@ -1,7 +1,8 @@
 //! Explicit, validated SQL and Parquet schemas loaded before any records are written.
 //!
-//! The bundled profile is data in `profiles/cloudera-impala-hive-v1.toml`. Both the SQL
-//! generator and the Parquet writer consume this contract; no values are sampled for types.
+//! The bundled profile is data in this crate's `profiles/cloudera-impala-hive-v1.toml`, inside
+//! the crate so that a packaged copy builds. Both the SQL generator and the Parquet writer
+//! consume this contract; no values are sampled for types.
 //! Profile parsing and validation happen once, outside the writing loops.
 //!
 //! ```
@@ -25,7 +26,7 @@ use tablekit::DataType;
 include!(concat!(env!("OUT_DIR"), "/compatibility.rs"));
 
 /// The editable source of the default profile, also useful for making a custom profile.
-pub const BUILTIN_TOML: &str = include_str!("../../../profiles/cloudera-impala-hive-v1.toml");
+pub const BUILTIN_TOML: &str = include_str!("../profiles/cloudera-impala-hive-v1.toml");
 
 /// A profile that could not be read, or would make an unsupported or lossy schema.
 #[derive(Clone, Debug, PartialEq, Eq)]

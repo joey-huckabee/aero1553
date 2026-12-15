@@ -20,9 +20,9 @@ disconnected machine as it is:
 The CLI's crates are tablekit's writers, which the repository vendors, and their crates.io
 dependencies: itoa and zmij for the CSV, the parquet crate's tree for Parquet (L3-RS-002).
 They are gathered through the Python extension's lockfile, which holds every crate the
-CLI's does, with PyO3 besides; the rest are for cargo-libc. Every download is checked against the SHA-256 its
-publisher gives (PyPI, crates.io, static.rust-lang.org, the GitHub release notes). Only
-the standard library is used.
+CLI's does, with PyO3 besides; the rest are for cargo-libc. Every download is checked against
+the SHA-256 its publisher gives (PyPI, crates.io, static.rust-lang.org, the GitHub release
+notes). Only the standard library is used.
 
 The C toolchains are not gathered: Visual Studio Build Tools on Windows and Clang, GCC and
 binutils on Linux. docs/BUILDING.md says how to carry those.

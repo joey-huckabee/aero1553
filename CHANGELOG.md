@@ -35,9 +35,11 @@ shared behavior) holds at any compatible version pair. See
   recording's size; with `--threads` above 0 each file's row groups are encoded on a thread
   of their own while the next is decoded, and the file is byte-identical at every count. On
   the golden 460,575-record recording it is 7.9 MB against the CSV's 71 MB.
-- **tablekit 0.8.0, with its Parquet writer** (`L3-RS-002`, `L3-RS-022`).
+- **tablekit 0.8.1, with its Parquet writer** (`L3-RS-002`, `L3-RS-022`).
   `third_party/tablekit` now vendors `tablekit-parquet` and `tablekit-profile` (with
-  tablekit's Impala type profile) beside the CSV crates; the CSV crates' code is unchanged
+  tablekit's Impala type profile) beside the CSV crates. 0.8.1 moves that profile inside
+  its crate: under 0.8.0 the Python sdist left it out and a wheel built from the sdist
+  failed; the CSV crates' code is unchanged
   but for lint attributes and comments. Parquet sits behind a default `parquet` Cargo
   feature, on in every release artifact: `--no-default-features` builds the CSV-only
   decoder with exactly the dependencies 5.11 had. CI lints, tests, MSRV-checks and runs

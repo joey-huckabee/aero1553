@@ -50,7 +50,7 @@ read.
 
 ## tablekit follow-ups
 
-Parquet output came from `tablekit-parquet` 0.8.0, vendored with the CSV writer
+Parquet output came from `tablekit-parquet` 0.8.0 (tablekit 0.8.1), vendored with the CSV writer
 (`L3-RS-002`, `L3-RS-022`), with the conditions the CSV met: the CSV decode unchanged,
 memory bounded by a row group, the file identical at every `--threads` count. What
 tablekit could change, to raise there rather than here:

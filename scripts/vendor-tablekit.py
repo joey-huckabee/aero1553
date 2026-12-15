@@ -1,6 +1,6 @@
 """Vendor tablekit's CSV and Parquet writers into third_party/tablekit; check the copy.
 
-    python3 scripts/vendor-tablekit.py update CLONE TAG   # e.g. ../tablekit v0.8.0
+    python3 scripts/vendor-tablekit.py update CLONE TAG   # e.g. ../tablekit v0.8.1
     python3 scripts/vendor-tablekit.py check              # run by repo-hygiene and CI
 
 aero1553 writes its CSV with tablekit-csv and its Parquet with tablekit-parquet (L3-RS-002).
@@ -44,7 +44,7 @@ CRATES = [
     "crates/tablekit-profile/Cargo.toml",
     "crates/tablekit-profile/build.rs",
     "crates/tablekit-profile/src",
-    "profiles/cloudera-impala-hive-v1.toml",
+    "crates/tablekit-profile/profiles",
 ]
 #: The workspace dependencies the vendored crates name, kept from tablekit's manifest.
 KEEP = ("zmij", "itoa", "parquet")

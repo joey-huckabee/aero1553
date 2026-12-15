@@ -4,7 +4,7 @@ use std::{env, fs, path::PathBuf};
 
 // Compatibility constants are generated from the same profile, never maintained by hand.
 fn main() {
-    let source = "../../profiles/cloudera-impala-hive-v1.toml";
+    let source = "profiles/cloudera-impala-hive-v1.toml";
     println!("cargo:rerun-if-changed={source}");
     let text = fs::read_to_string(source).expect("read bundled target profile");
     let profile: toml::Value = text.parse().expect("parse bundled target profile");
