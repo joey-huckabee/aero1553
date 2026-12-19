@@ -628,6 +628,107 @@ that each column is typed:
 `RT` / `MSG` / `STAT` / `CMD` of a spurious record, `ERROR` and `ERROR_CODE` on a clean
 record, an uncalibrated `DELTA`, and the vendor-empty `TERM_NAME` and gap columns.
 
+#### What a Parquet file looks like
+
+A Parquet file is binary, so it is looked at through a reader. Here is the small golden
+recording, `golden.draw.data.1553.aa.unused.mie_irig` (723 records), decoded both ways:
+
+```bash
+aero1553 decode golden.draw.data.1553.aa.unused.mie_irig -o rec.csv
+aero1553 decode golden.draw.data.1553.aa.unused.mie_irig --format parquet -o rec.parquet
+```
+
+Four of its rows as the CSV writes them -- a clean record, a record with one data word, an
+errored record and a spurious one (`MUX` is `aa`, from the file name):
+
+<!-- parquet-example-csv -->
+```text
+TIME_STAMP,RT,MSG,WD01,WD02,WD03,WD04,WD05,WD06,WD07,WD08,WD09,WD10,WD11,WD12,WD13,WD14,WD15,WD16,WD17,WD18,WD19,WD20,WD21,WD22,WD23,WD24,WD25,WD26,WD27,WD28,WD29,WD30,WD31,WD32,STAT,CMD,MUX,TERM_NAME,BUS,DELTA,IM_GAP,RCV_GAP,XMT_GAP,ERROR,ERROR_CODE
+365:23:59:59.950175,15,11R,0400,0000,0000,002F,CA22,002F,CA22,0000,0000,0000,0000,0000,0000,0000,0000,0000,0000,0000,0000,0000,0000,0000,0000,0000,0000,0000,0000,0000,0000,C771,,,7800,797E,aa,,B,0.000000,,,,,
+365:23:59:59.950382,5,0R,1234,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,2800,2810,aa,,A,0.000000,,,,,
+365:23:59:59.958355,15,11R,0400,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,797E,aa,,A,0.000197,,,,ERROR,011E
+365:23:59:59.955876,,,AAAA,BBBB,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,aa,,A,,,,,SPURIOUS,2001
+```
+
+The same four rows in the Parquet file, read with pandas (13 of the 46 columns):
+
+```python
+import pandas as pd
+
+df = pd.read_parquet("rec.parquet", dtype_backend="numpy_nullable")
+cols = ["TIME_STAMP", "RT", "MSG", "WD01", "WD02", "WD32", "STAT", "CMD",
+        "MUX", "BUS", "DELTA", "ERROR", "ERROR_CODE"]
+print(df.loc[[0, 1, 58, 37], cols].to_string())
+```
+
+<!-- parquet-example-table -->
+```text
+             TIME_STAMP    RT   MSG   WD01   WD02  WD32   STAT    CMD MUX BUS     DELTA     ERROR  ERROR_CODE
+0   365:23:59:59.950175    15   11R   1024      0  <NA>  30720  31102  aa   B       0.0      <NA>        <NA>
+1   365:23:59:59.950382     5    0R   4660   <NA>  <NA>  10240  10256  aa   A       0.0      <NA>        <NA>
+58  365:23:59:59.958355    15   11R   1024   <NA>  <NA>   <NA>  31102  aa   A  0.000197     ERROR         286
+37  365:23:59:59.955876  <NA>  <NA>  43690  48059  <NA>   <NA>   <NA>  aa   A      <NA>  SPURIOUS        8193
+```
+
+Reading it against the CSV:
+
+- **Words are numbers.** The CSV's `0400` is `1024`, `797E` is `31102`, and the spurious
+  record's `AAAA` is `43690`. `ERROR_CODE` is a number too: `011E` is `286`, `2001` is `8193`.
+  To show a word in hexadecimal again, format it: `f"{1024:04X}"` is `'0400'`.
+- **An empty CSV cell is `<NA>`** (a Parquet null): the words a record does not have
+  (`WD02`..`WD32` of the one-word record), the `STAT` an errored record lost, and everything
+  a spurious record has no Command Word for -- `RT`, `MSG`, `STAT`, `CMD` and `DELTA`. The
+  four vendor-empty columns (`TERM_NAME`, `IM_GAP`, `RCV_GAP`, `XMT_GAP`) are null on every
+  row.
+- **Everything else is the CSV's text**: `TIME_STAMP` in whatever rendering the decode used
+  (here day-of-year), `MSG`, `MUX`, `BUS` and `ERROR`.
+- **The rows are the CSV's rows**, in its order: row 58 of one is row 58 of the other.
+
+The schema, as PyArrow reports it (`pq.ParquetFile("rec.parquet").schema_arrow`), with the
+middle words left out:
+
+```text
+TIME_STAMP: string
+RT: int16
+MSG: string
+WD01: int32
+...                 (WD02 to WD31: int32)
+WD32: int32
+STAT: int32
+CMD: int32
+MUX: string
+TERM_NAME: string
+BUS: string
+DELTA: double
+IM_GAP: string
+RCV_GAP: string
+XMT_GAP: string
+ERROR: string
+ERROR_CODE: int32
+```
+
+Every column is nullable. Impala and Hive see `RT` as `SMALLINT`, the words as `INT`, `DELTA`
+as `DOUBLE` and the rest as `STRING`.
+
+The file's own metadata (`pq.ParquetFile("rec.parquet").metadata`) says what wrote it and how
+it is laid out:
+
+```text
+created_by: tablekit 0.8.0
+num_columns: 46
+num_rows: 723
+num_row_groups: 1
+format_version: 1.0
+```
+
+`created_by` names the version of tablekit's Parquet writer, not Aero1553's. A recording
+longer than a row group (65,536 records by default) has one row group per 65,536 records.
+Each column of each row group is compressed (`ZSTD` by default), dictionary-encoded where
+values repeat, and carries its minimum, maximum and null count -- in this file `CMD` runs
+from `10256` to `63970` with 33 nulls. Query engines such as Impala, Spark and DuckDB use
+those statistics to skip row groups that cannot match a filter, which is why a query on a
+large Parquet file can be much faster than the same query on the CSV.
+
 ```python
 import pandas as pd
 

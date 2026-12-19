@@ -19,6 +19,15 @@ shared behavior) holds at any compatible version pair. See
 
 ## [Unreleased]
 
+### Added
+
+- **`docs/USER-GUIDE.md` shows what a Parquet file looks like**: the same rows of the small
+  golden recording as the CSV writes them and as pandas reads them from the Parquet file,
+  what changed between the two (words as numbers, empty cells as nulls), the schema as
+  PyArrow reports it, and the file's metadata and per-column statistics.
+  `python/tests/test_parquet.py` regenerates every part of the example and fails if the
+  guide stops matching the decoder's output.
+
 ## [5.12.0] — 2026-12-15
 
 Parquet output. It was planned as 6.0.0; the maintainer chose to ship it as a 5.x minor, since
