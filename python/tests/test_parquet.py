@@ -23,8 +23,9 @@ from __future__ import annotations
 import csv
 import importlib.util
 import json
+import re
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +33,6 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-import tomllib
 
 from aero1553.cli import main
 
@@ -83,6 +83,7 @@ def _command(case: dict[str, Any], sources: list[Path], output: Path) -> list[st
 
 
 MICROS_PER_DAY = 86_400_000_000
+UTC = timezone.utc  # datetime.UTC is Python 3.11+; the package supports 3.10
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
@@ -113,6 +114,8 @@ class TimeContext:
             flags[name] = value
             i += 1
         if "--config" in flags:
+            # tomllib is Python 3.11+: on 3.10 a decode driven by a config file is skipped.
+            tomllib = pytest.importorskip("tomllib")
             doc = tomllib.loads(Path(flags["--config"]).read_text(encoding="utf-8"))
             output, decode = doc.get("output", {}), doc.get("decode", {})
             ctx.csv_format = output.get("output_time_format", ctx.csv_format).lower()
@@ -138,7 +141,24 @@ class TimeContext:
 
     def anchor_micros(self) -> int:
         assert self.anchor is not None
-        return (datetime.fromisoformat(self.anchor) - EPOCH) // timedelta(microseconds=1)
+        return (anchor_datetime(self.anchor) - EPOCH) // timedelta(microseconds=1)
+
+
+_ANCHOR = re.compile(
+    r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.(\d{1,6}))?([Zz]|[+-]\d\d:\d\d)"
+)
+
+
+def anchor_datetime(text: str) -> datetime:
+    """An anchor as Python's `datetime`. Python 3.10's `fromisoformat` reads neither `Z`
+    nor a fraction of other than three or six digits, so the fields are split here and
+    `datetime` builds and checks the instant."""
+    match = _ANCHOR.fullmatch(text)
+    assert match, text
+    *fields, fraction, zone = match.groups()
+    micro = int((fraction or "").ljust(6, "0"))
+    offset = timedelta(minutes=_offset_minutes(zone))
+    return datetime(*map(int, fields), micro, tzinfo=timezone(offset))
 
 
 def _offset_minutes(text: str) -> int:
@@ -460,13 +480,13 @@ def test_an_anchor_is_the_instant_python_reads(
     tmp_path: Path, recordings: dict[str, Path], anchor: str
 ) -> None:
     """The first record of an anchored file is the anchor, to the microsecond, as Python's
-    own `datetime.fromisoformat` reads it: every offset sign, fractions of every width, a
+    own `datetime` reads it: every offset sign, fractions of every width, a
     leap day, both sides of 1970 and both ends of the calendar."""
     output = tmp_path / "out.parquet"
     argv = ["decode", str(recordings["freerun-small"]), "--format", "parquet"]
     assert main([*argv, "-o", str(output), "--time-anchor", anchor]) == 0
     first = _time_column(pq.read_table(output))[0]
-    want = datetime.fromisoformat(anchor.replace("z", "Z"))
+    want = anchor_datetime(anchor)
     assert first == (want - EPOCH) // timedelta(microseconds=1)
 
 
