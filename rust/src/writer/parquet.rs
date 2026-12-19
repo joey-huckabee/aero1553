@@ -77,6 +77,17 @@ impl<'a> Clock<'a> {
         self.base.insert(base).value(&msg.timestamp).map_err(failed)
     }
 
+    /// The header a file of this output opens with: the schema, which follows the kind.
+    #[expect(
+        clippy::unused_self,
+        reason = "interim: the kind picks the TIME_STAMP type and metadata with tablekit 0.9"
+    )]
+    fn header(&self) -> Header {
+        Header {
+            fields: parquet_fields(),
+        }
+    }
+
     /// One WARN for each thing the column holds that its kind does not promise.
     fn report(&self) {
         let Some(base) = &self.base else { return };
@@ -292,14 +303,29 @@ fn empty_text(rows: usize) -> (Values, Option<Vec<bool>>) {
     (Values::Text(text), Some(vec![false; rows]))
 }
 
+/// What a file's writer opens with, known only once the recording's first record has
+/// settled `TIME_STAMP`'s kind (L2-WRT-030): so a writer opens at its first row group, or at
+/// the finish of a file with none.
+struct Header {
+    fields: Vec<Field>,
+}
+
+/// Work for an encoding thread: open the writer, then encode row groups.
+enum Job {
+    Open(Header),
+    Group(Batch),
+}
+
 /// Where a [`Sink`]'s row groups are encoded: on the calling thread, or on a thread of the
 /// sink's own, which encodes one row group while the calling thread decodes the next.
 enum Encoder<'s, W: Write + Send> {
+    /// The calling thread's encoder, before its writer has opened.
+    Unopened(W),
     Here(ParquetWriter<W>),
     Thread {
-        /// Full row groups for the thread. Bounded at one waiting, so memory stays at about
-        /// three row groups: one gathering, one waiting, one being encoded.
-        groups: mpsc::SyncSender<Batch>,
+        /// Jobs for the thread. Bounded at one waiting, so memory stays at about three row
+        /// groups: one gathering, one waiting, one being encoded.
+        jobs: mpsc::SyncSender<Job>,
         thread: ScopedJoinHandle<'s, Result<ParquetWriter<W>, TableError>>,
     },
 }
@@ -313,6 +339,9 @@ struct Sink<'s, W: Write + Send> {
     group_rows: usize,
     written: u64,
     destination: String,
+    options: ParquetOptions,
+    /// Whether the writer has been opened (sent its [`Header`]).
+    opened: bool,
 }
 
 /// tablekit's options for `settings`, the rest left at tablekit's defaults.
@@ -335,45 +364,101 @@ impl<'s, W: Write + Send + 's> Sink<'s, W> {
         destination: String,
         settings: &ParquetSettings,
         scope: Option<&'s thread::Scope<'s, 'e>>,
-    ) -> MieResult<Self> {
-        let writer = ParquetWriter::new(out, parquet_fields(), &table_options(settings))
-            .map_err(|e| table_error(&destination, e))?;
+    ) -> Self {
+        let options = table_options(settings);
         let encoder = match scope {
-            None => Encoder::Here(writer),
+            None => Encoder::Unopened(out),
             Some(scope) => {
-                let (groups, received) = mpsc::sync_channel::<Batch>(1);
+                let (jobs, received) = mpsc::sync_channel::<Job>(1);
+                let thread_options = options.clone();
                 let thread = scope.spawn(move || {
-                    let mut writer = writer;
-                    for batch in received {
-                        writer.write(&batch)?;
+                    let mut out = Some(out);
+                    let mut writer = None;
+                    for job in received {
+                        match job {
+                            Job::Open(header) => {
+                                if let Some(out) = out.take() {
+                                    writer = Some(ParquetWriter::new(
+                                        out,
+                                        header.fields,
+                                        &thread_options,
+                                    )?);
+                                }
+                            }
+                            Job::Group(batch) => {
+                                if let Some(writer) = writer.as_mut() {
+                                    writer.write(&batch)?;
+                                }
+                            }
+                        }
                     }
-                    Ok(writer)
+                    writer.ok_or_else(|| {
+                        TableError::Format("the Parquet writer was never opened".into())
+                    })
                 });
-                Encoder::Thread { groups, thread }
+                Encoder::Thread { jobs, thread }
             }
         };
-        Ok(Self {
+        Self {
             encoder: Some(encoder),
             rows: Rows::new(),
             group_rows: settings.row_group_rows.max(1),
             written: 0,
             destination,
-        })
+            options,
+            opened: false,
+        }
     }
 
-    fn push(&mut self, msg: &MieMessage, time: i64) -> MieResult<()> {
+    fn push(&mut self, msg: &MieMessage, time: i64, clock: &Clock<'_>) -> MieResult<()> {
         self.rows.push(msg, time);
         if self.rows.len == self.group_rows {
-            self.write_row_group()?;
+            self.write_row_group(clock)?;
+        }
+        Ok(())
+    }
+
+    /// The error that stopped the encoding thread, or the generic one.
+    fn failure(&mut self) -> MieError {
+        self.take_writer()
+            .err()
+            .unwrap_or_else(|| stopped(&self.destination))
+    }
+
+    /// Open the writer with `clock`'s header, once.
+    fn open(&mut self, clock: &Clock<'_>) -> MieResult<()> {
+        if self.opened {
+            return Ok(());
+        }
+        self.opened = true;
+        let header = clock.header();
+        match self.encoder.take() {
+            Some(Encoder::Unopened(out)) => {
+                let writer = ParquetWriter::new(out, header.fields, &self.options)
+                    .map_err(|e| table_error(&self.destination, e))?;
+                self.encoder = Some(Encoder::Here(writer));
+            }
+            Some(Encoder::Thread { jobs, thread }) => {
+                let sent = jobs.send(Job::Open(header)).is_ok();
+                self.encoder = Some(Encoder::Thread { jobs, thread });
+                if !sent {
+                    return Err(self.failure());
+                }
+            }
+            other => {
+                self.encoder = other;
+                return Err(self.failure());
+            }
         }
         Ok(())
     }
 
     /// Hand the rows gathered so far to the encoder as one row group.
-    fn write_row_group(&mut self) -> MieResult<()> {
+    fn write_row_group(&mut self, clock: &Clock<'_>) -> MieResult<()> {
         if self.rows.len == 0 {
             return Ok(());
         }
+        self.open(clock)?;
         let batch = self
             .rows
             .take_batch()
@@ -383,21 +468,13 @@ impl<'s, W: Write + Send + 's> Sink<'s, W> {
             Some(Encoder::Here(writer)) => writer
                 .write(&batch)
                 .map_err(|e| table_error(&self.destination, e))?,
-            Some(Encoder::Thread { groups, .. }) => {
-                if groups.send(batch).is_err() {
+            Some(Encoder::Thread { jobs, .. }) => {
+                if jobs.send(Job::Group(batch)).is_err() {
                     // The thread stopped on an error: report it.
-                    return Err(self
-                        .take_writer()
-                        .err()
-                        .unwrap_or_else(|| stopped(&self.destination)));
+                    return Err(self.failure());
                 }
             }
-            None => {
-                return Err(self
-                    .take_writer()
-                    .err()
-                    .unwrap_or_else(|| stopped(&self.destination)));
-            }
+            _ => return Err(self.failure()),
         }
         self.written += rows;
         Ok(())
@@ -408,20 +485,21 @@ impl<'s, W: Write + Send + 's> Sink<'s, W> {
     fn take_writer(&mut self) -> MieResult<ParquetWriter<W>> {
         match self.encoder.take() {
             Some(Encoder::Here(writer)) => Ok(writer),
-            Some(Encoder::Thread { groups, thread }) => {
-                drop(groups);
+            Some(Encoder::Thread { jobs, thread }) => {
+                drop(jobs);
                 match thread.join() {
                     Ok(done) => done.map_err(|e| table_error(&self.destination, e)),
                     Err(panic) => std::panic::resume_unwind(panic),
                 }
             }
-            None => Err(stopped(&self.destination)),
+            Some(Encoder::Unopened(_)) | None => Err(stopped(&self.destination)),
         }
     }
 
     /// Write the last row group and the footer; the caller commits the file.
-    fn finish(mut self) -> MieResult<u64> {
-        self.write_row_group()?;
+    fn finish(mut self, clock: &Clock<'_>) -> MieResult<u64> {
+        self.write_row_group(clock)?;
+        self.open(clock)?;
         self.take_writer()?
             .finish()
             .map_err(|e| table_error(&self.destination, e))?;
@@ -506,15 +584,16 @@ where
     let mut atomic = AtomicCsvFile::create(output.to_path_buf())?.no_clobber(opts.no_clobber);
     let (count, partial_info) = thread::scope(|scope| {
         let scope = (threads > 0).then_some(scope);
-        let mut sink = Sink::new(&mut atomic, output.display().to_string(), parquet, scope)?;
+        let mut sink = Sink::new(&mut atomic, output.display().to_string(), parquet, scope);
         let mut clock = Clock::new(&parquet.time, start);
         let streamed = messages.into_iter().try_for_each(|m| {
             let m = m?;
-            sink.push(&m, clock.value(&m)?)
+            let time = clock.value(&m)?;
+            sink.push(&m, time, &clock)
         });
         clock.report();
         let partial_info = partial_or_fail(streamed, opts.allow_partial)?;
-        MieResult::Ok((sink.finish()?, partial_info))
+        MieResult::Ok((sink.finish(&clock)?, partial_info))
     })?;
     commit_single_output(atomic, output, count, partial_info)
 }
@@ -571,29 +650,33 @@ where
             output.display().to_string(),
             parquet,
             scope,
-        )?;
+        );
         let mut errors = Sink::new(
             &mut errors_atomic,
             error_path.display().to_string(),
             parquet,
             scope,
-        )?;
+        );
         // One clock for both files, so they hold the same kind of value.
         let mut clock = Clock::new(&parquet.time, start);
         let streamed = messages.into_iter().try_for_each(|m| {
             let m = m?;
             let time = clock.value(&m)?;
             if m.error_label().is_empty() {
-                main.push(&m, time)
+                main.push(&m, time, &clock)
             } else {
-                errors.push(&m, time)
+                errors.push(&m, time, &clock)
             }
         });
         clock.report();
         let partial_info = partial_or_fail(streamed, opts.allow_partial)?;
         let error_rows = errors.written + errors.rows.len as u64;
-        let n_errors = if error_rows > 0 { errors.finish()? } else { 0 };
-        MieResult::Ok((main.finish()?, n_errors, partial_info))
+        let n_errors = if error_rows > 0 {
+            errors.finish(&clock)?
+        } else {
+            0
+        };
+        MieResult::Ok((main.finish(&clock)?, n_errors, partial_info))
     })?;
     commit_split_outputs(
         SplitCommit {
@@ -994,13 +1077,15 @@ mod tests {
                     ..ParquetSettings::default()
                 };
                 let scope = (threads > 0).then_some(scope);
-                let mut sink = Sink::new(Vec::new(), "mem".into(), &settings, scope).unwrap();
+                let time = TimeSettings::default();
+                let clock = Clock::new(&time, None);
+                let mut sink = Sink::new(Vec::new(), "mem".into(), &settings, scope);
                 for (i, m) in varied(25).iter().enumerate() {
-                    sink.push(m, 0).unwrap();
+                    sink.push(m, 0, &clock).unwrap();
                     assert_eq!(sink.written, (i as u64 + 1) / 10 * 10, "after row {i}");
                 }
                 assert_eq!(sink.rows.len, 5);
-                assert_eq!(sink.finish().unwrap(), 25);
+                assert_eq!(sink.finish(&clock).unwrap(), 25);
             });
         }
         // 0 is refused by the configuration; a caller passing it gets one-row groups.
@@ -1008,7 +1093,7 @@ mod tests {
             row_group_rows: 0,
             ..ParquetSettings::default()
         };
-        let sink = Sink::<Vec<u8>>::new(Vec::new(), "mem".into(), &settings, None).unwrap();
+        let sink = Sink::<Vec<u8>>::new(Vec::new(), "mem".into(), &settings, None);
         assert_eq!(sink.group_rows, 1);
     }
 
