@@ -216,11 +216,13 @@ impl CsvFormat {
     ///
     /// [`TableError::NoColumns`] for none, or [`TableError::Format`] for a
     /// [`CsvOptions::cell_formats`] entry that names no column, names one twice, or does not
-    /// suit the column's type.
+    /// suit the column's type. Timestamp schemas also return [`TableError::Format`],
+    /// before any output is written.
     pub fn new(schema: Vec<Field>, options: CsvOptions) -> Result<Self, TableError> {
         if schema.is_empty() {
             return Err(TableError::NoColumns);
         }
+        check_csv_types(schema.iter().map(|f| f.data_type))?;
         let formats = resolve_cell_formats(&schema, &options.cell_formats)?;
         let formatted = formats.iter().any(|&f| f != CellFormat::Default);
         let na_empty = options.na_rep.is_empty();
@@ -410,7 +412,8 @@ impl CsvFormat {
             Values::I8(v) => integer(out, v[row]),
             Values::I16(v) => integer(out, v[row]),
             Values::I32(v) => integer(out, v[row]),
-            Values::I64(v) => integer(out, v[row]),
+            // Timestamp schemas are refused at construction, before any cells are written.
+            Values::I64(v) | Values::TimestampMicrosUtc(v) => integer(out, v[row]),
             Values::U8(v) => integer(out, v[row]),
             Values::U16(v) => integer(out, v[row]),
             Values::U32(v) => integer(out, v[row]),
@@ -468,7 +471,7 @@ impl CsvFormat {
             Value::I8(v) => integer(out, v),
             Value::I16(v) => integer(out, v),
             Value::I32(v) => integer(out, v),
-            Value::I64(v) => integer(out, v),
+            Value::I64(v) | Value::TimestampMicrosUtc(v) => integer(out, v),
             Value::U8(v) => integer(out, v),
             Value::U16(v) => integer(out, v),
             Value::U32(v) => integer(out, v),
@@ -514,7 +517,7 @@ impl CsvFormat {
             Value::I8(v) => integer(out, v),
             Value::I16(v) => integer(out, v),
             Value::I32(v) => integer(out, v),
-            Value::I64(v) => integer(out, v),
+            Value::I64(v) | Value::TimestampMicrosUtc(v) => integer(out, v),
             Value::U8(v) => integer(out, v),
             Value::U16(v) => integer(out, v),
             Value::U32(v) => integer(out, v),
@@ -601,6 +604,7 @@ fn column_value(column: &Column, row: usize) -> Value<'_> {
         Values::I16(v) => Value::I16(v[row]),
         Values::I32(v) => Value::I32(v[row]),
         Values::I64(v) => Value::I64(v[row]),
+        Values::TimestampMicrosUtc(v) => Value::TimestampMicrosUtc(v[row]),
         Values::U8(v) => Value::U8(v[row]),
         Values::U16(v) => Value::U16(v[row]),
         Values::U32(v) => Value::U32(v[row]),
@@ -1361,7 +1365,8 @@ impl<W: Write> CsvWriter<W> {
     ///
     /// # Errors
     ///
-    /// [`TableError::NoColumns`] for no columns, or the output failed.
+    /// [`TableError::NoColumns`] for no columns, [`TableError::Format`] for timestamp
+    /// columns (before any output), or the output failed.
     pub fn new(mut out: W, schema: Vec<Field>, options: CsvOptions) -> Result<Self, TableError> {
         let format = CsvFormat::new(schema, options)?;
         let mut buffer = Vec::with_capacity(FLUSH_AT + 4096);
@@ -1589,6 +1594,7 @@ pub fn write_to(out: impl Write, batch: &Batch, options: &CsvOptions) -> Result<
 ///
 /// The file could not be written.
 pub fn write_file(path: &Path, batch: &Batch, options: &CsvOptions) -> Result<u64, TableError> {
+    check_csv_types(batch.columns().iter().map(|c| c.values().data_type()))?;
     write_atomically(path, |out| write_to(out, batch, options))
 }
 
@@ -1620,5 +1626,20 @@ pub fn write_source_file<S: Source>(
     source: &mut S,
     options: &CsvOptions,
 ) -> Result<u64, S::Error> {
+    check_csv_types(source.schema().iter().map(|f| f.data_type))?;
     write_atomically(path, |out| write_source(out, source, options))
+}
+
+fn check_csv_types(mut types: impl Iterator<Item = tablekit::DataType>) -> Result<(), TableError> {
+    if types.any(|t| t == tablekit::DataType::TimestampMicrosUtc) {
+        return Err(timestamp_not_supported());
+    }
+    Ok(())
+}
+
+#[cold]
+fn timestamp_not_supported() -> TableError {
+    TableError::Format(
+        "CSV does not support TimestampMicrosUtc; render timestamp text in the caller".into(),
+    )
 }

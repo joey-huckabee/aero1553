@@ -45,14 +45,14 @@ path = "src/bin/aero1553.rs"
 # Vendored in third_party/tablekit at a tablekit tag (scripts/vendor-tablekit.py),
 # not fetched: tablekit is private, and a vendored copy builds anywhere, offline
 # included. Its own dependencies are itoa and zmij.
-tablekit = { path = "../third_party/tablekit/crates/tablekit", version = "0.6.0" }
-tablekit-csv = { path = "../third_party/tablekit/crates/tablekit-csv", version = "0.7.1" }
+tablekit = { path = "../third_party/tablekit/crates/tablekit", version = "0.7.0" }
+tablekit-csv = { path = "../third_party/tablekit/crates/tablekit-csv", version = "0.8.0" }
 # tablekit's Parquet writer (`decode --format parquet`, L2-WRT-029), vendored the
 # same way. It brings the `parquet` crate (without Arrow) and its codecs --
 # Snappy, gzip and Zstandard, the last compiled from C -- so it sits behind the
 # `parquet` feature: `--no-default-features` builds the CSV-only decoder with
 # just the dependencies above.
-tablekit-parquet = { path = "../third_party/tablekit/crates/tablekit-parquet", version = "0.8.0", optional = true }
+tablekit-parquet = { path = "../third_party/tablekit/crates/tablekit-parquet", version = "0.9.0", optional = true }
 
 [features]
 default = ["parquet"]
