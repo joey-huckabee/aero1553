@@ -14,7 +14,7 @@ import csv
 import importlib.util
 import io
 import math
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -27,6 +27,7 @@ from aero1553.reader import MieFileReader
 from aero1553.writer import WriteOptions, write_csv, write_csv_split
 
 ROOT = Path(__file__).resolve().parents[2]
+UTC = timezone.utc  # datetime.UTC is Python 3.11+; the package supports 3.10
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 MICROS_PER_DAY = 86_400_000_000
 
@@ -70,7 +71,14 @@ def _irig_micros(text: str) -> int:
 
 
 def _anchor_micros(anchor: str) -> int:
-    return (datetime.fromisoformat(anchor) - EPOCH) // timedelta(microseconds=1)
+    # Python 3.10's fromisoformat reads neither `Z` nor a fraction of other than 3 or 6 digits.
+    clock, zone = anchor[:-1], "+00:00"
+    if anchor[-1] not in "Zz":
+        clock, zone = anchor[:-6], anchor[-6:]
+    if "." in clock:
+        whole, fraction = clock.split(".")
+        clock = f"{whole}.{fraction.ljust(6, '0')}"
+    return (datetime.fromisoformat(clock + zone) - EPOCH) // timedelta(microseconds=1)
 
 
 def _half_away(q: Fraction) -> int:
