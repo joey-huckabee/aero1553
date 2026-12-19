@@ -284,6 +284,7 @@ def _sample_exceptions() -> dict[str, Aero1553Error]:
         "MieHomogeneousPayloadError": e.MieHomogeneousPayloadError("a.mie", 8, 4),
         "MieTimestampFormatMismatchError": e.MieTimestampFormatMismatchError(8, 3, 2, 7),
         "MieCalendarUnavailableError": e.MieCalendarUnavailableError("day 366"),
+        "MieTimeStampUnavailableError": e.MieTimeStampUnavailableError("day 366"),
         "MieFirstRecordTruncatedError": e.MieFirstRecordTruncatedError(8, 40, 10),
         "MiePayloadError": e.MiePayloadError(16, "bad payload"),
         "MieWriterError": e.MieWriterError("o.csv", OSError(28, "No space")),

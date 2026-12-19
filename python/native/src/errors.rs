@@ -141,6 +141,9 @@ fn build(py: Python<'_>, err: MieError) -> PyResult<PyErr> {
         MieError::CalendarUnavailable { detail } => {
             ("MieCalendarUnavailableError", (detail,).into_pyobject(py)?)
         }
+        MieError::TimeStampUnavailable { detail } => {
+            ("MieTimeStampUnavailableError", (detail,).into_pyobject(py)?)
+        }
         MieError::IncompatibleMergeInputs {
             file_index,
             path: p,

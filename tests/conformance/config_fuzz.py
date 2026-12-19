@@ -62,6 +62,7 @@ _KEYS = [
     "output_time_format",
     "year",
     "utc_offset",
+    "time_anchor",
     "error_mode",
     "detect_records",
     "lookahead_records",

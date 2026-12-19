@@ -99,3 +99,8 @@ logical = "NONE"
 sql = "STRING"
 physical = "BYTE_ARRAY"
 logical = "STRING"
+
+[mappings.timestamp_micros_utc]
+sql = "TIMESTAMP"
+physical = "INT64"
+logical = "TIMESTAMP(MICROS,true)"

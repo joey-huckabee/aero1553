@@ -1,7 +1,7 @@
 [package]
 name = "tablekit-parquet"
 description = "Writes tablekit tables as Parquet, with the types Impala reads."
-version = "0.8.0"
+version = "0.9.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

@@ -1,0 +1,2 @@
+ERROR [aero1553::cli] <CONFIG>: Invalid output.time_anchor: "2026-07-11T15:00:00": a zone is required: Z, or +HH:MM / -HH:MM. Expected YYYY-MM-DDTHH:MM:SS[.ffffff] followed by Z or +HH:MM / -HH:MM, e.g. 2026-07-11T15:00:00Z
+Error: <CONFIG>: Invalid output.time_anchor: "2026-07-11T15:00:00": a zone is required: Z, or +HH:MM / -HH:MM. Expected YYYY-MM-DDTHH:MM:SS[.ffffff] followed by Z or +HH:MM / -HH:MM, e.g. 2026-07-11T15:00:00Z

@@ -109,6 +109,9 @@ pub enum DataType {
     F32,
     /// 64-bit floating point.
     F64,
+    /// Signed microseconds since 1970-01-01T00:00:00Z, already resolved by the caller.
+    /// No clock conversion, timezone inference or calendar-range restriction is applied.
+    TimestampMicrosUtc,
     /// UTF-8 text.
     Text,
 }
@@ -139,6 +142,8 @@ pub enum Values {
     F32(Vec<f32>),
     /// See [`DataType::F64`].
     F64(Vec<f64>),
+    /// See [`DataType::TimestampMicrosUtc`].
+    TimestampMicrosUtc(Vec<i64>),
     /// See [`DataType::Text`].
     Text(Text),
 }
@@ -296,7 +301,7 @@ impl Values {
             Values::I8(v) => v.len(),
             Values::I16(v) => v.len(),
             Values::I32(v) => v.len(),
-            Values::I64(v) => v.len(),
+            Values::I64(v) | Values::TimestampMicrosUtc(v) => v.len(),
             Values::U8(v) => v.len(),
             Values::U16(v) => v.len(),
             Values::U32(v) => v.len(),
@@ -328,6 +333,7 @@ impl Values {
             Values::U64(_) => DataType::U64,
             Values::F32(_) => DataType::F32,
             Values::F64(_) => DataType::F64,
+            Values::TimestampMicrosUtc(_) => DataType::TimestampMicrosUtc,
             Values::Text(_) => DataType::Text,
         }
     }
@@ -426,6 +432,7 @@ impl Column {
             Values::U64(v) => v.get(row).map(|&x| Value::U64(x)),
             Values::F32(v) => v.get(row).map(|&x| Value::F32(x)),
             Values::F64(v) => v.get(row).map(|&x| Value::F64(x)),
+            Values::TimestampMicrosUtc(v) => v.get(row).map(|&x| Value::TimestampMicrosUtc(x)),
             Values::Text(v) => v.get(row).map(Value::Text),
         };
         v.unwrap_or(Value::Missing)
@@ -461,6 +468,8 @@ pub enum Value<'a> {
     F32(f32),
     /// See [`DataType::F64`].
     F64(f64),
+    /// See [`DataType::TimestampMicrosUtc`].
+    TimestampMicrosUtc(i64),
     /// See [`DataType::Text`].
     Text(&'a str),
 }
@@ -482,6 +491,7 @@ impl Value<'_> {
             Value::U64(_) => DataType::U64,
             Value::F32(_) => DataType::F32,
             Value::F64(_) => DataType::F64,
+            Value::TimestampMicrosUtc(_) => DataType::TimestampMicrosUtc,
             Value::Text(_) => DataType::Text,
         })
     }

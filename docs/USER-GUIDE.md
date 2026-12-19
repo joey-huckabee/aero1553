@@ -614,11 +614,11 @@ aero1553 decode rec.mie --format parquet -o rec.parquet
 The file is the CSV in another encoding. It has the same 46 columns, with the same names in
 the same order, and the same rows in the same order; every option -- filters, merges,
 `--separate-errors` (which writes `rec_errors.parquet`), `--allow-partial`, `--no-clobber`,
-the `TIME_STAMP` rendering, `MUX` -- shapes it exactly as it shapes the CSV. What changes is
-that each column is typed:
+`MUX` -- shapes it exactly as it shapes the CSV. What changes is that each column is typed:
 
 | Columns | Parquet type (Impala) | Holds |
 |---|---|---|
+| `TIME_STAMP` | `TIMESTAMP` or `BIGINT` | the record's time as a number: a real timestamp when the decode knows enough, otherwise the recording's own count -- see [What TIME_STAMP holds in a Parquet file](#what-time_stamp-holds-in-a-parquet-file) |
 | `RT` | `INT32`, 16-bit (`SMALLINT`) | the RT address, 0-31 |
 | `WD01`..`WD32`, `STAT`, `CMD`, `ERROR_CODE` | `INT32` (`INT`) | the 16-bit word as a number: `0x797E` is `31102`, where the CSV writes `797E` |
 | `DELTA` | `DOUBLE` | the full value; the CSV rounds it to six decimals |
@@ -635,8 +635,12 @@ recording, `golden.draw.data.1553.aa.unused.mie_irig` (723 records), decoded bot
 
 ```bash
 aero1553 decode golden.draw.data.1553.aa.unused.mie_irig -o rec.csv
-aero1553 decode golden.draw.data.1553.aa.unused.mie_irig --format parquet -o rec.parquet
+aero1553 decode golden.draw.data.1553.aa.unused.mie_irig --format parquet --year 2024 -o rec.parquet
 ```
+
+`--year 2024` makes `TIME_STAMP` a real timestamp in the Parquet file (see
+[What TIME_STAMP holds in a Parquet file](#what-time_stamp-holds-in-a-parquet-file)); it
+does not change the CSV, whose default `doy` rendering needs no year.
 
 Four of its rows as the CSV writes them -- a clean record, a record with one data word, an
 errored record and a spurious one (`MUX` is `aa`, from the file name):
@@ -663,11 +667,11 @@ print(df.loc[[0, 1, 58, 37], cols].to_string())
 
 <!-- parquet-example-table -->
 ```text
-             TIME_STAMP    RT   MSG   WD01   WD02  WD32   STAT    CMD MUX BUS     DELTA     ERROR  ERROR_CODE
-0   365:23:59:59.950175    15   11R   1024      0  <NA>  30720  31102  aa   B       0.0      <NA>        <NA>
-1   365:23:59:59.950382     5    0R   4660   <NA>  <NA>  10240  10256  aa   A       0.0      <NA>        <NA>
-58  365:23:59:59.958355    15   11R   1024   <NA>  <NA>   <NA>  31102  aa   A  0.000197     ERROR         286
-37  365:23:59:59.955876  <NA>  <NA>  43690  48059  <NA>   <NA>   <NA>  aa   A      <NA>  SPURIOUS        8193
+                         TIME_STAMP    RT   MSG   WD01   WD02  WD32   STAT    CMD MUX BUS     DELTA     ERROR  ERROR_CODE
+0  2024-12-30 23:59:59.950175+00:00    15   11R   1024      0  <NA>  30720  31102  aa   B       0.0      <NA>        <NA>
+1  2024-12-30 23:59:59.950382+00:00     5    0R   4660   <NA>  <NA>  10240  10256  aa   A       0.0      <NA>        <NA>
+58 2024-12-30 23:59:59.958355+00:00    15   11R   1024   <NA>  <NA>   <NA>  31102  aa   A  0.000197     ERROR         286
+37 2024-12-30 23:59:59.955876+00:00  <NA>  <NA>  43690  48059  <NA>   <NA>   <NA>  aa   A      <NA>  SPURIOUS        8193
 ```
 
 Reading it against the CSV:
@@ -680,15 +684,18 @@ Reading it against the CSV:
   a spurious record has no Command Word for -- `RT`, `MSG`, `STAT`, `CMD` and `DELTA`. The
   four vendor-empty columns (`TERM_NAME`, `IM_GAP`, `RCV_GAP`, `XMT_GAP`) are null on every
   row.
-- **Everything else is the CSV's text**: `TIME_STAMP` in whatever rendering the decode used
-  (here day-of-year), `MSG`, `MUX`, `BUS` and `ERROR`.
+- **`TIME_STAMP` is a timestamp**, not the CSV's text: with `--year 2024`, day 365 is
+  30 December 2024, in UTC. Without a year it would be a count of microseconds; see the
+  next section.
+- **Everything else is the CSV's text**: `MSG`, `MUX`, `BUS` and `ERROR`.
 - **The rows are the CSV's rows**, in its order: row 58 of one is row 58 of the other.
 
 The schema, as PyArrow reports it (`pq.ParquetFile("rec.parquet").schema_arrow`), with the
 middle words left out:
 
+<!-- parquet-example-schema -->
 ```text
-TIME_STAMP: string
+TIME_STAMP: timestamp[us, tz=UTC]
 RT: int16
 MSG: string
 WD01: int32
@@ -707,21 +714,32 @@ ERROR: string
 ERROR_CODE: int32
 ```
 
-Every column is nullable. Impala and Hive see `RT` as `SMALLINT`, the words as `INT`, `DELTA`
-as `DOUBLE` and the rest as `STRING`.
+Every column is nullable. Impala and Hive see `TIME_STAMP` as `TIMESTAMP` (it would be
+`BIGINT` without `--year`), `RT` as `SMALLINT`, the words as `INT`, `DELTA` as `DOUBLE` and
+the rest as `STRING`.
 
 The file's own metadata (`pq.ParquetFile("rec.parquet").metadata`) says what wrote it and how
 it is laid out:
 
+<!-- parquet-example-metadata -->
 ```text
-created_by: tablekit 0.8.0
+created_by: tablekit 0.9.0
 num_columns: 46
 num_rows: 723
 num_row_groups: 1
 format_version: 1.0
+
+aero1553.version: 5.13.0
+aero1553.time_stamp: timestamp-utc
+aero1553.year: 2024
+aero1553.utc_offset: Z
+aero1553.time_anchor:
+aero1553.standard_tick_rate_hz:
 ```
 
-`created_by` names the version of tablekit's Parquet writer, not Aero1553's. A recording
+`created_by` names the version of tablekit's Parquet writer, not Aero1553's; the
+`aero1553.*` keys below it are the footer's key-value metadata, which say what `TIME_STAMP`
+holds and the settings behind it (`pq.ParquetFile("rec.parquet").metadata.metadata`). A recording
 longer than a row group (65,536 records by default) has one row group per 65,536 records.
 Each column of each row group is compressed (`ZSTD` by default), dictionary-encoded where
 values repeat, and carries its minimum, maximum and null count -- in this file `CMD` runs
@@ -787,6 +805,163 @@ Things to know:
   Impala) may refuse; current Impala and Hive read it. The file is Parquet format 1.0.
 - **The vendor diff stays a CSV job.** Parquet is for analysis; compare against DDC's own
   output with the CSV.
+
+#### What TIME_STAMP holds in a Parquet file
+
+The CSV writes a record's time as text, in the rendering `--output-time-format` picks
+(`doy`, the vendor's `DDD:HH:MM:SS.uuuuuu`, by default). A Parquet file stores it as a
+64-bit number instead, so it sorts, compares and loads as a time. **`--output-time-format`
+does not affect a Parquet file**: it chooses the CSV's text, and there is no text here.
+
+A number needs a meaning, and an MIE recording does not carry everything a real point in
+time needs. There are three kinds of clock in a recording:
+
+- **Calendar-locked IRIG** (the card had IRIG-B lock): each record has a day of the year
+  and a time of day, to the microsecond -- but **no year and no time zone**. IRIG-B carries
+  neither.
+- **Freerun IRIG** (the card had no IRIG-B lock): the same fields, but counted by the
+  card's own oscillator from wherever it started. Day 0 can appear. The fields measure
+  time between records exactly; they do not say when anything happened.
+- **Standard**: a 32-bit counter with no epoch and no unit. Its rate is the card's to know
+  (`--standard-tick-rate-hz`).
+
+So what `TIME_STAMP` holds depends on the recording and on what you tell the decoder. The
+recording's **first record** settles it, once for the whole file (both files, with
+`--separate-errors`). There are five kinds:
+
+| Recording | You give | Kind (`aero1553.time_stamp`) | `TIME_STAMP` holds | Parquet type |
+|---|---|---|---|---|
+| calendar-locked IRIG | `--year` | `timestamp-utc` | the instant: microseconds since 1970-01-01T00:00:00Z | `TIMESTAMP` (UTC, microseconds) |
+| calendar-locked IRIG | nothing | `irig-us-of-year` | microseconds since 00:00:00 on day 1 of the (unknown) year | `INT64` |
+| freerun IRIG | `--time-anchor` | `timestamp-anchored` | the instant: the anchor, plus the record's distance from the first record | `TIMESTAMP` (UTC, microseconds) |
+| freerun IRIG | nothing | `freerun-us` | microseconds since 00:00:00 on day 1 of the card's own count (day 0 is negative) | `INT64` |
+| Standard | `--time-anchor` and `--standard-tick-rate-hz` | `timestamp-anchored` | the instant: the anchor, plus the ticks since the first record converted at the rate | `TIMESTAMP` (UTC, microseconds) |
+| Standard | nothing | `standard-ticks` | the raw counter, as the CSV shows it in hexadecimal | `INT64` |
+
+Nothing is rounded away: an IRIG time is whole microseconds, and every kind but one is an
+exact count of them. The one exception is an anchored Standard file, which converts ticks to
+microseconds at your rate and rounds half away from zero, as `DELTA` does.
+
+The same record, `365:23:59:59.950175` in the CSV, in each kind of file:
+
+<!-- parquet-time-kinds -->
+| Decode | `TIME_STAMP` | Read as |
+|---|---|---|
+| `--year 2024` | `1735603199950175` | 2024-12-30 23:59:59.950175 UTC (day 365 of a leap year is 30 December) |
+| `--year 2024 --utc-offset -05:00` | `1735621199950175` | 2024-12-31 04:59:59.950175 UTC: the recorder's clock ran five hours behind UTC |
+| nothing | `31535999950175` | 364 days, 23:59:59.950175 after the start of day 1 |
+
+Python's own `datetime` agrees: `datetime(2024, 1, 1, tzinfo=UTC) + timedelta(microseconds=31535999950175)`
+is `2024-12-30 23:59:59.950175+00:00`. With the `TIMESTAMP` type, a reader does that for
+you: pandas shows `2024-12-30 23:59:59.950175+00:00`, and Impala, Spark and DuckDB show a
+timestamp.
+
+##### Making it a timestamp
+
+- **Calendar-locked IRIG: give the year** with `--year YYYY` (`output.year`). If the
+  recorder's IRIG source was not on UTC, also give its offset with `--utc-offset +HH:MM` or
+  `-HH:MM` (`output.utc_offset`). **Without `--utc-offset` the time is taken as UTC (`Z`).**
+  The value stored is always UTC; the offset says how to get there.
+- **Freerun IRIG: give an anchor**, the real time of the recording's first record, with
+  `--time-anchor` (`output.time_anchor`):
+
+  ```bash
+  aero1553 decode rec.mie --format parquet -o rec.parquet --time-anchor 2026-07-11T15:00:00Z
+  ```
+
+  Every record is then the anchor plus its distance from the first record, measured on the
+  card's clock. That distance is exact; how true the result is depends on how well you know
+  the start and how far the card's oscillator drifted over the recording.
+- **Standard: give an anchor and the counter's rate**, `--time-anchor ... --standard-tick-rate-hz HZ`.
+  An anchor without a rate is refused (exit `2`): ticks without a rate are not a length of
+  time.
+
+**The anchor's format** is `YYYY-MM-DDTHH:MM:SS`, then optionally `.` and one to six
+fraction digits, then a zone: `Z`, or `+HH:MM` / `-HH:MM`. Any offset works, and the instant
+is what counts: `2026-07-11T10:00:00-05:00` and `2026-07-11T15:00:00Z` are the same anchor.
+The decoder checks it strictly and says what is wrong: the date must exist
+(`2026-02-29` does not), the time must be below `24:00:00`, and **the zone is required**,
+because a time without one is not a point in time. A bad anchor is a usage error (exit `4`)
+on the command line and a config error (exit `5`) in a config file.
+
+**"The first record" is the recording's first, before any filter.** An anchor names when the
+recording started, so `--include-rts 5` does not move every time to the first RT 5 record.
+
+**An anchor is refused where it cannot be right:**
+
+- on a **calendar-locked** recording (exit `2`): its own clock is already real time, and an
+  anchor that disagreed with it would be wrong one way or the other. Give `--year` instead.
+- on a **merge** of two or more inputs (exit `4`, before anything is read): a merge's inputs
+  are calendar-locked IRIG, and an anchor names when *one* recording started.
+
+A year given for a freerun or Standard recording has no effect on its `TIME_STAMP`.
+
+##### Knowing which kind a file holds
+
+Every Parquet file says what its `TIME_STAMP` means, in its footer's key-value metadata.
+Every key is in every file; a setting you did not give is the empty string:
+
+| Key | Value |
+|---|---|
+| `aero1553.version` | the decoder's version, e.g. `5.13.0` |
+| `aero1553.time_stamp` | the kind, from the table above; empty in a file with no records |
+| `aero1553.year` | `--year`, e.g. `2024` |
+| `aero1553.utc_offset` | `--utc-offset`, `Z` or `+HH:MM` / `-HH:MM`; `Z` when not given, since that is the offset applied |
+| `aero1553.time_anchor` | `--time-anchor`, as you wrote it |
+| `aero1553.standard_tick_rate_hz` | `--standard-tick-rate-hz` |
+
+```python
+import pyarrow.parquet as pq
+
+meta = pq.ParquetFile("rec.parquet").metadata.metadata  # bytes keys and values
+kind = meta[b"aero1553.time_stamp"].decode()            # e.g. "timestamp-utc"
+```
+
+DuckDB: `SELECT * FROM parquet_kv_metadata('rec.parquet')`.
+
+##### Loading many files into one table
+
+One column whose meaning varies by file is flexible -- you can decode what you have, with
+or without a year -- but **do not load files of different kinds into one table**: a count of
+microseconds since day 1 and a UTC instant are both numbers, and mixed they are nonsense. The
+types help: the timestamp kinds are `TIMESTAMP` (Iceberg `timestamptz`) and the others
+`INT64` (`BIGINT`, Iceberg `long`), so an engine refuses to load a timestamp file into a
+`BIGINT` table, or the reverse. Two files that are both `INT64` -- `irig-us-of-year` and
+`standard-ticks`, say -- are not told apart by type, so **read `aero1553.time_stamp` before
+loading** and route each file to the table for its kind. SQL engines and Iceberg do not show
+file metadata in a query; the loader has to read it.
+
+A file decoded without a year can be made into timestamps later, once you know the year:
+
+```python
+import pandas as pd
+
+df = pd.read_parquet("rec.parquet")   # kind irig-us-of-year
+df["TIME"] = pd.Timestamp("2024-01-01", tz="UTC") + pd.to_timedelta(df.TIME_STAMP, unit="us")
+```
+
+##### Edge cases
+
+- **A recording that crosses New Year.** IRIG's day of year goes from 365 (or 366) back to
+  1, and there is one `--year` for the whole decode. The decoder WARNs at the step back;
+  rows after it are dated a year early. Split the recording at the boundary and decode each
+  part with its own `--year`.
+- **A day that does not exist in the year** -- day 366 with `--year 2023` -- fails the
+  decode (exit `2`), naming the record: the year is wrong for this recording, which makes
+  every date in it suspect. Nothing is written.
+- **Freerun records in a calendar-locked recording** (the card lost IRIG-B lock part-way
+  through): their fields are used as they read, since the card's oscillator carried on from
+  the locked time, and the decoder WARNs once with how many there were. They may have
+  drifted.
+- **A Standard counter that wraps.** A 32-bit counter at 1 MHz wraps every 71.6 minutes.
+  When a reading is below the one before it, an anchored file takes that as one wrap and
+  adds 2^32 ticks, so time keeps moving forward; the decoder WARNs once with the count of
+  wraps. If your recorder can reset its counter mid-recording, check that WARN.
+- **Day 0** appears only on a freerun clock. In a `freerun-us` file it is negative.
+- **The IRIG day-of-year discrepancy.** Some DDC firmware reports the day of year
+  differently from the vendor's CSV (see [VENDOR-CSV-DIFFS.md](VENDOR-CSV-DIFFS.md)
+  section 5). The decoder WARNs whenever it resolves a day into a date, as it does for
+  `--year`.
 
 #### Why Parquet needs `-o`
 

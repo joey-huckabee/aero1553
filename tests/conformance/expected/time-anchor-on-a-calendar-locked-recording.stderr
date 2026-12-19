@@ -1,0 +1,2 @@
+ERROR [aero1553::cli] Cannot write the Parquet TIME_STAMP: --time-anchor / output.time_anchor was given, but this recording is calendar-locked IRIG: its own clock is real time. Remove the anchor, and give --year for a timestamp. See docs/USER-GUIDE.md, "What TIME_STAMP holds in a Parquet file".
+Error: Cannot write the Parquet TIME_STAMP: --time-anchor / output.time_anchor was given, but this recording is calendar-locked IRIG: its own clock is real time. Remove the anchor, and give --year for a timestamp. See docs/USER-GUIDE.md, "What TIME_STAMP holds in a Parquet file".

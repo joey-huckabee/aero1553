@@ -34,7 +34,8 @@ no_clobber         = false       # true | false
 max_sort_group     = 65536       # 1..=1048576 (1 disables row reordering)
 output_time_format = "doy"       # doy | iso | dom (how TIME_STAMP is WRITTEN)
 # year             = 2026        # 1..=9999; required by iso/dom, ignored by doy
-utc_offset         = "+00:00"    # Z | +HH:MM | -HH:MM (iso zone designator)
+utc_offset         = "+00:00"    # Z | +HH:MM | -HH:MM (iso zone; Parquet clock offset)
+# time_anchor      = "2026-07-11T15:00:00Z"   # Parquet: real time of the first record
 # threads          = 2           # 0..=16 row-rendering threads (unset = min(cores-1, 2))
 parquet_compression    = "zstd"   # zstd | snappy | gzip | none (Parquet only)
 parquet_row_group_rows = 65536    # records per Parquet row group, >= 1, no upper limit
@@ -74,7 +75,8 @@ exclude_subaddresses = []        # array of integers in [0, 31]
 | `output.max_sort_group` | int | `65536` | `--max-sort-group` | L2-WRT-022, L1-OUT-003 |
 | `output.output_time_format` | string | `"doy"` | `--output-time-format` | L2-CFG-012, L2-WRT-025 |
 | `output.year` | int | unset | `--year` | L2-CFG-012, L2-WRT-026 |
-| `output.utc_offset` | string | `"+00:00"` | `--utc-offset` | L2-CFG-012, L2-WRT-025 |
+| `output.utc_offset` | string | `"+00:00"` | `--utc-offset` | L2-CFG-012, L2-WRT-025, L2-WRT-030 |
+| `output.time_anchor` | string | unset | `--time-anchor` | L2-WRT-030 |
 | `output.threads` | int | unset (`min(cores - 1, 2)`) | `--threads` | L2-WRT-027 |
 | `output.parquet_compression` | string | `"zstd"` | `--parquet-compression` | L2-WRT-029 |
 | `output.parquet_row_group_rows` | int | `65536` | `--parquet-row-group-rows` | L2-WRT-029 |
@@ -380,6 +382,8 @@ There is no year the decoder could default to that would be right — the system
 
 **Year rollover.** A recording that crosses midnight on 31 December has its day-of-year wrap while the whole decode uses one year, so rows after the wrap are dated a year early. The decoder emits one WARN per input naming the configured year and carries on; it deliberately does **not** auto-increment, because sync-loss corruption produces the same backward step and advancing the year on corrupt data would be the worse error. Split the recording at the boundary and decode each part with its own year.
 
+**Parquet.** The year also makes a calendar-locked recording's Parquet `TIME_STAMP` a UTC timestamp (L2-WRT-030), whatever `output_time_format` says; day 366 against a common year fails that decode too.
+
 **Validation:** rejected at load time if not an integer, or outside `[1, 9999]`. The upper bound is four digits because `iso` formats the year as exactly `YYYY`; a five-digit year would widen column 1 without warning.
 
 ### `utc_offset`
@@ -392,7 +396,21 @@ The zone designator appended by the `iso` rendering (L2-WRT-025). Ignored by `do
 
 > **The default asserts UTC.** Most IRIG installations are UTC-disciplined, which is why that is the default — but a site running local time and leaving this unset gets an ISO stamp that is confidently wrong by a fixed offset on every row, with nothing in the CSV to say so. Set it explicitly if your site is not UTC.
 
+**Parquet.** With `year`, the offset turns the recording's local day and time into UTC for the Parquet `TIME_STAMP` (L2-WRT-030): the stored value is always UTC, so here the offset *does* shift the value. Unset means the clock was on UTC.
+
 **Validation:** rejected at load time unless it is `Z` (case-insensitive) or a signed `+HH:MM` / `-HH:MM` with `HH` in `[0, 23]` and `MM` in `[0, 59]`. The shape is checked exactly: `+5:00`, `+0500` and a trailing-space variant are all rejected, because a zone that parsed loosely would silently shift every ISO timestamp in the file.
+
+### `time_anchor`
+
+**Type:** string · **Default:** unset · **CLI:** `--time-anchor <TIME>`
+
+The real time of the recording's first record, for a Parquet `TIME_STAMP` (L2-WRT-030). A freerun IRIG clock counts from wherever it started and a Standard counter has no epoch; the anchor says when the first record happened, and every record is then the anchor plus its distance from the first on the card's clock. A Standard recording also needs `decode.standard_tick_rate_hz`, to turn ticks into time. No effect on CSV output.
+
+The format is `YYYY-MM-DDTHH:MM:SS`, an optional `.` and one to six fraction digits, and a zone, `Z` or `+HH:MM` / `-HH:MM`: `"2026-07-11T15:00:00Z"`, `"2026-07-11T10:00:00.25-05:00"`. The zone is required, because a time without one is not an instant. "The first record" is the recording's first, before any filter.
+
+An anchor on a calendar-locked recording fails the decode (exit `2`): its clock is already real time, so give `year` instead. With two or more inputs it is a usage error (exit `4`). A site config should not normally set this key, since an anchor belongs to one recording; pass `--time-anchor` per decode.
+
+**Validation:** rejected at load time unless it matches the format exactly, with a year in `[1, 9999]`, a date that exists, a time below `24:00:00` (no leap second) and a zone offset within `23:59`.
 
 ### `threads`
 

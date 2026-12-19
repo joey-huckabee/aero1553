@@ -40,6 +40,7 @@ pub mod reader;
 mod source;
 pub mod sync;
 mod text;
+pub mod timebase;
 pub mod writer;
 
 pub use reader::{MieFileReader, ReaderOptions};

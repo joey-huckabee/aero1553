@@ -104,6 +104,13 @@ DECODE OPTIONS:
                                         (default Z, meaning UTC). IRIG-B
                                         carries no timezone, so this states
                                         what the recording could not. L2-WRT-025
+  --time-anchor YYYY-MM-DDTHH:MM:SS[.ffffff](Z|+HH:MM|-HH:MM)
+                                        Real time of the recording's first
+                                        record. Makes a freerun IRIG or
+                                        Standard (with --standard-tick-rate-hz)
+                                        recording's Parquet TIME_STAMP a
+                                        timestamp. Single input only.
+                                        L2-WRT-030
   --detect-records N                    Records probed by timestamp-
                                         format auto-detection (1..=32,
                                         default 8). L2-DEC-015.
@@ -233,6 +240,8 @@ struct DecodeArgs {
     year: Option<u16>,
     /// L2-WRT-025: UTC offset in minutes for the `iso` zone designator.
     utc_offset_minutes: Option<i16>,
+    /// L2-WRT-030: the real time of the recording's first record.
+    time_anchor: Option<crate::timebase::TimeAnchor>,
     detect_records: Option<usize>,
     lookahead_records: Option<usize>,
     standard_tick_rate_hz: Option<f64>,
@@ -356,7 +365,8 @@ impl CliError {
             crate::error::MieErrorKind::NoValidRecords
             | crate::error::MieErrorKind::HomogeneousPayload
             | crate::error::MieErrorKind::TimestampFormatMismatch
-            | crate::error::MieErrorKind::CalendarUnavailable => exit_code::NO_RECORDS,
+            | crate::error::MieErrorKind::CalendarUnavailable
+            | crate::error::MieErrorKind::TimeStampUnavailable => exit_code::NO_RECORDS,
             _ => exit_code::RUNTIME,
         };
         Self {
@@ -1140,6 +1150,13 @@ fn parse_decode(iter: &mut ArgIter<'_>) -> Result<DecodeArgs, ParseError> {
                 args.utc_offset_minutes =
                     Some(parse_utc_offset_arg(&a.value("--utc-offset", iter)?)?);
             }
+            "--time-anchor" => {
+                let text = a.value("--time-anchor", iter)?;
+                args.time_anchor = Some(
+                    crate::timebase::TimeAnchor::parse(&text)
+                        .map_err(|e| format!("invalid --time-anchor: {e}"))?,
+                );
+            }
             // L2-CLI-019: `--time-format` was split in v3.0.0. This arm exists
             // so the diagnostic can name both replacements -- the generic
             // unknown-option path below would report only that the flag is
@@ -1758,10 +1775,13 @@ fn reader_options(cfg: &DecoderConfig) -> ReaderOptions {
         mux_enabled: cfg.mux_enabled,
         mux_delimiter: cfg.mux_delimiter.clone(),
         mux_field: cfg.mux_field,
-        // `Some(_)` only when a calendar rendering is actually in force, so
+        // `Some(_)` only when a calendar rendering, or a Parquet TIME_STAMP made a
+        // timestamp by the year (L2-WRT-030), is actually in force, so
         // a `year` left in a site config does not change the reader's
         // diagnostics for a `doy` run (L2-WRT-026 clause 5).
-        calendar_year: if cfg.output_time_format.needs_calendar() {
+        calendar_year: if cfg.output_time_format.needs_calendar()
+            || (cfg.output_format == "parquet" && cfg.year.is_some())
+        {
             cfg.year
         } else {
             None
@@ -1794,6 +1814,7 @@ fn build_config_overrides(
         output_time_format: args.output_time_format,
         year: args.year,
         utc_offset_minutes: args.utc_offset_minutes,
+        time_anchor: args.time_anchor.clone(),
         // A CLI flag flips the option on; absence leaves the config value intact
         // (Some(false) would clobber a `true` from the config).
         no_clobber: if args.no_clobber { Some(true) } else { None },
@@ -1898,14 +1919,32 @@ fn execute_decode_or_merge(
     // L2-WRT-027: an unset count takes the host-derived default.
     let threads = cfg.threads.unwrap_or_else(crate::writer::default_threads);
     let readers = &opened.readers;
+    // L2-WRT-030: the recording's first timestamp, noted before any filter can drop it,
+    // so a Parquet TIME_STAMP's kind and anchor come from the record that started it.
+    let start = std::cell::Cell::new(None);
+    let note_start = |m: &crate::error::MieResult<crate::models::MieMessage>| {
+        if start.get().is_none()
+            && let Ok(m) = m
+        {
+            start.set(Some(m.timestamp));
+        }
+    };
     if !merge_requested {
         // L2-WRT-021: canonical row order is the LAST stage before the writer, so
         // the guarantee holds over exactly the rows that reach the CSV.
         let messages = readers[0]
             .iter()
+            .inspect(note_start)
             .filter_messages(cfg.filters.clone())
             .order_rows(cfg.max_sort_group);
-        return Ok(write_messages(messages, output, cfg, write_opts, threads));
+        return Ok(write_messages(
+            messages,
+            output,
+            cfg,
+            write_opts,
+            threads,
+            Some(&start),
+        ));
     }
 
     match crate::merge::MergedRecordIter::new(
@@ -1931,12 +1970,14 @@ fn execute_decode_or_merge(
             // before it propagates, so no row is held behind it.
             let result = write_messages(
                 merged
+                    .inspect(note_start)
                     .filter_messages(cfg.filters.clone())
                     .order_rows(cfg.max_sort_group),
                 output,
                 cfg,
                 write_opts,
                 threads,
+                Some(&start),
             );
             let n = collapsed.load(std::sync::atomic::Ordering::Relaxed);
             if n > 0 {
@@ -2005,6 +2046,17 @@ fn run_decode(globals: GlobalArgs, mut args: DecodeArgs) -> Result<u8, CliError>
              cannot use: MUX is how its rows tell their recorders apart. Decode \
              the inputs one at a time, or take MUX from the file names \
              (no fixed value) or leave it empty (--no-mux)",
+            input_paths.len()
+        )));
+    }
+    // L2-WRT-030: an anchor names when ONE recording started. A merge's inputs are all
+    // calendar-locked IRIG (L2-MRG-003), whose clocks are already real time.
+    if merge_requested && let Some(anchor) = &cfg.time_anchor {
+        return Err(CliError::usage(format!(
+            "a time anchor ({}) names when one recording started, and a merge of {} \
+             inputs is calendar-locked IRIG, whose own clock is real time. Remove the \
+             anchor, or decode the recording it belongs to on its own",
+            quote(anchor.as_str()),
             input_paths.len()
         )));
     }
@@ -2216,11 +2268,15 @@ fn write_messages<I>(
     cfg: &DecoderConfig,
     write_opts: WriteOptions,
     threads: usize,
+    start: Option<&std::cell::Cell<Option<crate::models::Timestamp>>>,
 ) -> crate::error::MieResult<crate::writer::WriteOutcome>
 where
     I: Iterator<Item = crate::error::MieResult<crate::models::MieMessage>>,
 {
     let error_mode = cfg.error_mode;
+    // Only Parquet types TIME_STAMP from the recording's start (L2-WRT-030).
+    #[cfg(not(feature = "parquet"))]
+    let _ = start;
     // L2-WRT-029: Parquet. Its rows are gathered on this thread; `--threads`
     // above 0 encodes each file's row groups on a thread of its own. `decode`
     // refused a Parquet run without `-o` before opening any input.
@@ -2231,19 +2287,29 @@ where
         let parquet = crate::writer::ParquetSettings {
             compression: cfg.parquet_compression,
             row_group_rows: cfg.parquet_row_group_rows,
+            time: crate::timebase::TimeSettings {
+                year: cfg.year,
+                utc_offset_minutes: cfg.utc_offset_minutes,
+                anchor: cfg.time_anchor.clone(),
+                standard_tick_rate_hz: cfg.standard_tick_rate_hz,
+            },
         };
         return if error_mode == ErrorMode::Separate {
-            crate::writer::write_parquet_split_threaded(messages, out, write_opts, parquet, threads)
-                .inspect(|outcome| {
-                    log_info!(
-                        "wrote {} messages + {} errors to {}",
-                        outcome.normal_count,
-                        outcome.error_count,
-                        crate::text::show(&out)
-                    );
-                })
+            crate::writer::write_parquet_split_threaded(
+                messages, out, write_opts, &parquet, threads, start,
+            )
+            .inspect(|outcome| {
+                log_info!(
+                    "wrote {} messages + {} errors to {}",
+                    outcome.normal_count,
+                    outcome.error_count,
+                    crate::text::show(&out)
+                );
+            })
         } else {
-            crate::writer::write_parquet_threaded(messages, out, write_opts, parquet, threads)
+            crate::writer::write_parquet_threaded(
+                messages, out, write_opts, &parquet, threads, start,
+            )
         };
     }
     // Separate mode requires a file path; stdout in that case forces inline
@@ -2338,7 +2404,7 @@ fn classify_decode_exit(
             log_info!("decode exit class: no-records (timestamp-format-mismatch)");
             exit_code::NO_RECORDS
         }
-        Err(e @ MieError::CalendarUnavailable { .. }) => {
+        Err(e @ (MieError::CalendarUnavailable { .. } | MieError::TimeStampUnavailable { .. })) => {
             // L2-WRT-026 + L1-EXIT-002: the operator asked for a rendering the
             // recording cannot supply. Same class as TimestampFormatMismatch
             // and for the same reason -- the flag and the file disagree, and
@@ -2348,6 +2414,8 @@ fn classify_decode_exit(
             log_error!("{e}");
             eprint_line!("Error: {e}");
             log_info!("decode exit class: no-records (calendar-unavailable)");
+            // L2-WRT-030 puts a Parquet TIME_STAMP the settings cannot type in this
+            // class for the same reason.
             exit_code::NO_RECORDS
         }
         Err(e @ MieError::UnrecoverableSyncLoss { .. }) => {

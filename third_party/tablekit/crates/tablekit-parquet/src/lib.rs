@@ -48,9 +48,10 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
-use parquet::basic::{Compression, LogicalType, Repetition, Type as PhysicalType};
+use parquet::basic::{Compression, LogicalType, Repetition, TimeUnit, Type as PhysicalType};
 use parquet::column::writer::ColumnWriter;
 use parquet::data_type::{ByteArray, FixedLenByteArray};
+use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::types::Type;
@@ -59,6 +60,11 @@ use tablekit::{
     write_atomically,
 };
 pub use tablekit_profile::{BUILTIN_TOML as DEFAULT_PARQUET_PROFILE, TargetProfile};
+
+// These are byte-format markers, not the actual crate or repository version. Keep them
+// fixed across version bumps so unchanged schemas retain identical footer bytes.
+const LEGACY_CREATED_BY_FORMAT_MARKER: &str = "tablekit 0.8.0";
+const TIMESTAMP_CREATED_BY_FORMAT_MARKER: &str = "tablekit 0.9.0";
 
 /// How the file is compressed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -148,6 +154,51 @@ impl<W: Write + Send> ParquetWriter<W> {
         options: &ParquetOptions,
         profile: &TargetProfile,
     ) -> Result<Self, TableError> {
+        Self::new_with_profile_and_metadata(out, schema, options, profile, Vec::new())
+    }
+
+    /// Starts a file with the bundled profile and caller-owned UTF-8 footer metadata.
+    /// Pairs are retained exactly, in order, including duplicates and empty strings.
+    /// An empty vector is identical to [`Self::new`], including absence of metadata.
+    ///
+    /// ```
+    /// use tablekit::{Batch, Column, Values};
+    /// use tablekit_parquet::{ParquetOptions, ParquetWriter};
+    /// let batch = Batch::new(vec![Column::new("time", Values::TimestampMicrosUtc(vec![0, -1]))])?;
+    /// let mut bytes = Vec::new();
+    /// let mut writer = ParquetWriter::new_with_metadata(
+    ///     &mut bytes, batch.schema(), &ParquetOptions::default(),
+    ///     vec![("source".into(), "already resolved UTC".into())],
+    /// )?;
+    /// writer.write(&batch)?;
+    /// assert_eq!(writer.finish()?, 2);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    /// As [`Self::new`].
+    pub fn new_with_metadata(
+        out: W,
+        schema: Vec<Field>,
+        options: &ParquetOptions,
+        metadata: Vec<(String, String)>,
+    ) -> Result<Self, TableError> {
+        let profile = TargetProfile::builtin().map_err(profile_error)?;
+        Self::new_with_profile_and_metadata(out, schema, options, profile, metadata)
+    }
+
+    /// Starts a file with a validated profile and the same metadata contract as
+    /// [`Self::new_with_metadata`]. No entries are injected or interpreted.
+    ///
+    /// # Errors
+    /// As [`Self::new_with_profile`].
+    pub fn new_with_profile_and_metadata(
+        out: W,
+        schema: Vec<Field>,
+        options: &ParquetOptions,
+        profile: &TargetProfile,
+        metadata: Vec<(String, String)>,
+    ) -> Result<Self, TableError> {
         if options.data_page_bytes == 0 || options.write_batch_rows == 0 {
             return Err(TableError::Format(
                 "Parquet page size and write batch rows must be positive".into(),
@@ -171,13 +222,29 @@ impl<W: Write + Send> ParquetWriter<W> {
             ParquetCompression::Gzip => Compression::GZIP(parquet::basic::GzipLevel::default()),
             ParquetCompression::Zstd => Compression::ZSTD(parquet::basic::ZstdLevel::default()),
         };
-        let properties = WriterProperties::builder()
+        let created_by = if schema
+            .iter()
+            .any(|f| f.data_type == tablekit::DataType::TimestampMicrosUtc)
+        {
+            TIMESTAMP_CREATED_BY_FORMAT_MARKER
+        } else {
+            LEGACY_CREATED_BY_FORMAT_MARKER
+        };
+        let mut properties = WriterProperties::builder()
             .set_compression(compression)
             .set_dictionary_enabled(options.dictionary)
             .set_data_page_size_limit(options.data_page_bytes)
             .set_write_batch_size(options.write_batch_rows)
-            .set_created_by(format!("tablekit {}", env!("CARGO_PKG_VERSION")))
-            .build();
+            .set_created_by(created_by.to_owned());
+        if !metadata.is_empty() {
+            properties = properties.set_key_value_metadata(Some(
+                metadata
+                    .into_iter()
+                    .map(|(key, value)| KeyValue::new(key, Some(value)))
+                    .collect(),
+            ));
+        }
+        let properties = properties.build();
         let writer = SerializedFileWriter::new(out, Arc::new(root), Arc::new(properties))
             .map_err(format_error)?;
         Ok(ParquetWriter {
@@ -249,7 +316,7 @@ fn format_error(e: parquet::errors::ParquetError) -> TableError {
 /// The Parquet type of one column: optional, with the physical and logical types in the
 /// table above.
 fn column_type(field: &Field, profile: &TargetProfile) -> Result<Type, TableError> {
-    let mapping = profile.mapping(field.data_type);
+    let mapping = profile.mapping(field.data_type).map_err(profile_error)?;
     let physical = match mapping.physical.as_str() {
         "BOOLEAN" => PhysicalType::BOOLEAN,
         "INT32" => PhysicalType::INT32,
@@ -279,6 +346,7 @@ fn column_type(field: &Field, profile: &TargetProfile) -> Result<Type, TableErro
             Some(LogicalType::decimal(scale, precision))
         }
         "STRING" => Some(LogicalType::String),
+        "TIMESTAMP(MICROS,true)" => Some(LogicalType::timestamp(true, TimeUnit::MICROS)),
         other => {
             return Err(TableError::Format(format!(
                 "unsupported logical type {other}"
@@ -353,7 +421,7 @@ fn write_column(writer: &mut ColumnWriter<'_>, column: &Column) -> Result<(), Ta
             Int32ColumnWriter,
             (0..rows).filter(present).map(|r| i32::from(v[r])).collect()
         ),
-        Values::I64(v) => put!(
+        Values::I64(v) | Values::TimestampMicrosUtc(v) => put!(
             Int64ColumnWriter,
             (0..rows).filter(present).map(|r| v[r]).collect()
         ),

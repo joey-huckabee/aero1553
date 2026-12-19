@@ -19,12 +19,52 @@ shared behavior) holds at any compatible version pair. See
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking for Parquet output: `TIME_STAMP` is a number, not text** (`L1-OUT-005`,
+  `L2-WRT-030`). It was the CSV's rendering; it is now a 64-bit integer that keeps every
+  microsecond, and `--output-time-format` no longer affects a Parquet file. What the number
+  means -- the file's kind -- is settled from the recording's first record, before any
+  filter, and from what the decode was given:
+  - calendar-locked IRIG with `--year`: `timestamp-utc`, the instant, typed
+    `TIMESTAMP(isAdjustedToUTC, MICROS)`; `--utc-offset` is the recording clock's offset,
+    `Z` when not given;
+  - calendar-locked IRIG without a year: `irig-us-of-year`, microseconds since day 1;
+  - freerun IRIG: `freerun-us`, or `timestamp-anchored` with `--time-anchor`;
+  - Standard: `standard-ticks`, the raw counter, or `timestamp-anchored` with
+    `--time-anchor` and `--standard-tick-rate-hz`.
+
+  Every Parquet file states its kind and settings in footer metadata: `aero1553.version`,
+  `aero1553.time_stamp`, `aero1553.year`, `aero1553.utc_offset`, `aero1553.time_anchor`
+  and `aero1553.standard_tick_rate_hz`, every key always present and empty when unset.
+  `docs/USER-GUIDE.md`, "What TIME_STAMP holds in a Parquet file", documents each kind,
+  how to choose one, how to load files into a data lake, and the edge cases.
+- **Rust API**: `ParquetSettings` has a `time: TimeSettings` field and is no longer `Copy`
+  or `Eq`; `MieError` has a `TimeStampUnavailable` variant. Both break code that builds
+  `ParquetSettings` with a struct literal or matches `MieError` exhaustively.
+
 ### Added
+
+- **`--time-anchor TIME` / `[output] time_anchor`** (`L2-WRT-030`): the real time of the
+  recording's first record, as `YYYY-MM-DDTHH:MM:SS[.ffffff]` and a zone (`Z` or
+  `+HH:MM` / `-HH:MM`). It makes a freerun IRIG recording's Parquet `TIME_STAMP` a
+  timestamp, and a Standard one's with a tick rate. It is checked strictly: a malformed
+  anchor is a usage error (exit `4`) or a config error (exit `5`). An anchor on a
+  calendar-locked recording, or on a Standard one without a tick rate, fails the decode
+  (exit `2`); with two or more inputs it is a usage error. Python:
+  `DecoderConfig.time_anchor`.
+- **`MieTimeStampUnavailableError` / `MieError::TimeStampUnavailable`** (exit `2`): a
+  Parquet `TIME_STAMP` the settings cannot type. Covers an anchor that cannot apply, a day
+  that does not exist in `--year`, and an anchored value out of range.
+- **WARNs** for Parquet `TIME_STAMP` values the kind does not promise: freerun records in a
+  recording that began calendar-locked, and each wrap of an anchored Standard counter,
+  counted once per decode.
 
 - **`docs/USER-GUIDE.md` shows what a Parquet file looks like**: the same rows of the small
   golden recording as the CSV writes them and as pandas reads them from the Parquet file,
   what changed between the two (words as numbers, empty cells as nulls), the schema as
-  PyArrow reports it, and the file's metadata and per-column statistics.
+  PyArrow reports it, and the file's metadata and per-column statistics. The example is
+  decoded with `--year 2024`, so its `TIME_STAMP` is a timestamp.
   `python/tests/test_parquet.py` regenerates every part of the example and fails if the
   guide stops matching the decoder's output.
 
