@@ -524,6 +524,12 @@ impl<'a> Clock<'a> {
         self.base.insert(base).value(ts)
     }
 
+    /// The settings the clock resolves with (the Parquet footer states them).
+    #[cfg(feature = "parquet")]
+    pub(crate) fn settings(&self) -> &'a TimeSettings {
+        self.settings
+    }
+
     /// The kind, once a record has resolved it.
     pub(crate) fn kind(&self) -> Option<TimeStampKind> {
         self.base.as_ref().map(TimeBase::kind)
