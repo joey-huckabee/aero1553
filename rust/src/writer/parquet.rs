@@ -32,13 +32,18 @@ use super::{
 use crate::error::{MieError, MieResult};
 use crate::log_warn;
 use crate::models::{Direction, MAX_DATA_WORDS, MieMessage, Timestamp};
-use crate::timebase::{TimeBase, TimeBaseError, TimeSettings};
+use crate::timebase::{TimeBase, TimeBaseError, TimeSettings, TimeStampKind};
 
 /// The Parquet file's 46 columns: the CSV's ([`output_fields`]), with `TIME_STAMP` a number
-/// rather than text (L2-WRT-030).
-fn parquet_fields() -> Vec<Field> {
+/// rather than text (L2-WRT-030) -- a UTC timestamp when `timestamp`, a plain integer
+/// otherwise.
+fn parquet_fields(timestamp: bool) -> Vec<Field> {
     let mut fields = output_fields();
-    fields[0].data_type = DataType::I64;
+    fields[0].data_type = if timestamp {
+        DataType::TimestampMicrosUtc
+    } else {
+        DataType::I64
+    };
     fields
 }
 
@@ -78,13 +83,47 @@ impl<'a> Clock<'a> {
     }
 
     /// The header a file of this output opens with: the schema, which follows the kind.
-    #[expect(
-        clippy::unused_self,
-        reason = "interim: the kind picks the TIME_STAMP type and metadata with tablekit 0.9"
-    )]
+    /// The header a file of this output opens with: the `TIME_STAMP` type its kind calls for,
+    /// and the footer metadata stating the kind and the settings behind it (L2-WRT-030
+    /// clauses 1 and 2). Every key is always written; a setting not given is empty, and so is
+    /// the kind of a file no record reached.
     fn header(&self) -> Header {
+        let kind = self.base.as_ref().map(TimeBase::kind);
+        let timestamp = kind.is_some_and(TimeStampKind::is_timestamp);
+        let s = self.settings;
+        let metadata = [
+            ("aero1553.version", env!("CARGO_PKG_VERSION").to_owned()),
+            (
+                "aero1553.time_stamp",
+                kind.map_or_else(String::new, |k| k.as_str().to_owned()),
+            ),
+            (
+                "aero1553.year",
+                s.year.map_or_else(String::new, |y| y.to_string()),
+            ),
+            (
+                "aero1553.utc_offset",
+                crate::models::format_utc_offset(s.utc_offset_minutes),
+            ),
+            (
+                "aero1553.time_anchor",
+                s.anchor
+                    .as_ref()
+                    .map_or_else(String::new, |a| a.as_str().to_owned()),
+            ),
+            (
+                "aero1553.standard_tick_rate_hz",
+                s.standard_tick_rate_hz
+                    .map_or_else(String::new, |hz| hz.to_string()),
+            ),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect();
         Header {
-            fields: parquet_fields(),
+            fields: parquet_fields(timestamp),
+            metadata,
+            timestamp,
         }
     }
 
@@ -252,10 +291,19 @@ impl Rows {
     }
 
     /// The rows gathered so far as a batch, leaving this empty for the next row group.
-    fn take_batch(&mut self) -> Result<Batch, TableError> {
+    /// `timestamp` types `TIME_STAMP` as a UTC timestamp rather than a plain integer.
+    fn take_batch(&mut self, timestamp: bool) -> Result<Batch, TableError> {
         let rows = std::mem::take(&mut self.len);
         let mut values: Vec<(Values, Option<Vec<bool>>)> = Vec::with_capacity(46);
-        values.push((Values::I64(std::mem::take(&mut self.time_stamp)), None));
+        let times = std::mem::take(&mut self.time_stamp);
+        values.push((
+            if timestamp {
+                Values::TimestampMicrosUtc(times)
+            } else {
+                Values::I64(times)
+            },
+            None,
+        ));
         let (v, p) = self.rt.take();
         values.push((Values::U8(v), Some(p)));
         let (v, p) = self.msg.take();
@@ -282,7 +330,7 @@ impl Rows {
         let (v, p) = self.error_code.take();
         values.push((Values::U16(v), Some(p)));
 
-        let columns = parquet_fields()
+        let columns = parquet_fields(timestamp)
             .into_iter()
             .zip(values)
             .map(|(field, (values, present))| match present {
@@ -308,6 +356,10 @@ fn empty_text(rows: usize) -> (Values, Option<Vec<bool>>) {
 /// the finish of a file with none.
 struct Header {
     fields: Vec<Field>,
+    /// The footer's key-value metadata, in order.
+    metadata: Vec<(String, String)>,
+    /// Whether `TIME_STAMP` is a timestamp rather than a plain integer.
+    timestamp: bool,
 }
 
 /// Work for an encoding thread: open the writer, then encode row groups.
@@ -342,6 +394,8 @@ struct Sink<'s, W: Write + Send> {
     options: ParquetOptions,
     /// Whether the writer has been opened (sent its [`Header`]).
     opened: bool,
+    /// The opened header's [`Header::timestamp`].
+    timestamp: bool,
 }
 
 /// tablekit's options for `settings`, the rest left at tablekit's defaults.
@@ -378,10 +432,11 @@ impl<'s, W: Write + Send + 's> Sink<'s, W> {
                         match job {
                             Job::Open(header) => {
                                 if let Some(out) = out.take() {
-                                    writer = Some(ParquetWriter::new(
+                                    writer = Some(ParquetWriter::new_with_metadata(
                                         out,
                                         header.fields,
                                         &thread_options,
+                                        header.metadata,
                                     )?);
                                 }
                             }
@@ -407,6 +462,7 @@ impl<'s, W: Write + Send + 's> Sink<'s, W> {
             destination,
             options,
             opened: false,
+            timestamp: false,
         }
     }
 
@@ -432,10 +488,16 @@ impl<'s, W: Write + Send + 's> Sink<'s, W> {
         }
         self.opened = true;
         let header = clock.header();
+        self.timestamp = header.timestamp;
         match self.encoder.take() {
             Some(Encoder::Unopened(out)) => {
-                let writer = ParquetWriter::new(out, header.fields, &self.options)
-                    .map_err(|e| table_error(&self.destination, e))?;
+                let writer = ParquetWriter::new_with_metadata(
+                    out,
+                    header.fields,
+                    &self.options,
+                    header.metadata,
+                )
+                .map_err(|e| table_error(&self.destination, e))?;
                 self.encoder = Some(Encoder::Here(writer));
             }
             Some(Encoder::Thread { jobs, thread }) => {
@@ -461,7 +523,7 @@ impl<'s, W: Write + Send + 's> Sink<'s, W> {
         self.open(clock)?;
         let batch = self
             .rows
-            .take_batch()
+            .take_batch(self.timestamp)
             .map_err(|e| table_error(&self.destination, e))?;
         let rows = batch.rows() as u64;
         match &mut self.encoder {
@@ -802,7 +864,7 @@ mod tests {
             for (r, m) in chunk.iter().enumerate() {
                 rows.push(m, i64::try_from(r).unwrap() * 3 - 7);
             }
-            let batch = rows.take_batch().unwrap();
+            let batch = rows.take_batch(false).unwrap();
             assert_eq!(rows.len, 0);
             assert_eq!(batch.rows(), chunk.len());
             let names: Vec<_> = batch.columns().iter().map(Column::name).collect();

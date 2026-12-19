@@ -165,6 +165,13 @@ def _irig_text(micros: int) -> str:
     return f"{day + 1}:{hour:02d}:{minute:02d}:{second:02d}.{micro:06d}"
 
 
+def _time_column(table: pa.Table) -> list[int]:
+    """TIME_STAMP as integers, a timestamp as its microseconds since the epoch. Read as the
+    stored INT64 rather than as `datetime`s, which end at the years 1 and 9999 where an
+    anchor's offset can carry an instant past."""
+    return table.column("TIME_STAMP").cast(pa.int64()).to_pylist()
+
+
 def time_kind(ctx: TimeContext, first: str) -> str:
     """The kind L2-WRT-030 gives a file whose recording's first CSV cell is `first`."""
     standard = first.startswith("0x")
@@ -221,12 +228,48 @@ def _cell(name: str, value: Any) -> str:
     return text
 
 
-def _check_schema(table: pa.Table, path: Path) -> None:
-    """The types L2-WRT-029 clause 1 names, every column nullable."""
+METADATA_KEYS = [
+    "aero1553.version",
+    "aero1553.time_stamp",
+    "aero1553.year",
+    "aero1553.utc_offset",
+    "aero1553.time_anchor",
+    "aero1553.standard_tick_rate_hz",
+]
+
+
+def _offset_text(minutes: int) -> str:
+    if minutes == 0:
+        return "Z"
+    sign = "-" if minutes < 0 else "+"
+    return f"{sign}{abs(minutes) // 60:02d}:{abs(minutes) % 60:02d}"
+
+
+def _check_metadata(path: Path, ctx: TimeContext, kind: str) -> None:
+    """L2-WRT-030 clause 2: exactly the decoder's keys, each always present, each
+    the setting the decode was given or empty."""
+    raw = pq.ParquetFile(path).metadata.metadata or {}
+    meta = {k.decode(): v.decode() for k, v in raw.items()}
+    # PyArrow returns the footer's pairs as a dict whose order is its own.
+    assert sorted(meta) == sorted(METADATA_KEYS), f"{path.name}: {list(meta)}"
+    from aero1553 import __version__
+
+    assert meta["aero1553.version"] == __version__
+    assert meta["aero1553.time_stamp"] == kind, (path.name, meta, kind)
+    assert meta["aero1553.year"] == ("" if ctx.year is None else str(ctx.year))
+    assert meta["aero1553.utc_offset"] == _offset_text(ctx.utc_offset_minutes)
+    assert meta["aero1553.time_anchor"] == (ctx.anchor or "")
+    rate = meta["aero1553.standard_tick_rate_hz"]
+    assert (float(rate) if rate else None) == ctx.tick_rate_hz
+
+
+def _check_schema(table: pa.Table, path: Path, kind: str) -> None:
+    """The types L2-WRT-029 clause 1 and L2-WRT-030 clause 1 name, every column nullable."""
     for field in table.schema:
         assert field.nullable, f"{path.name}: {field.name} is not nullable"
         if field.name == "TIME_STAMP":
-            want = pa.int64()
+            timestamp = kind.startswith("timestamp-")
+            want = pa.timestamp("us", tz="UTC") if timestamp else pa.int64()
         elif field.name in WORDS:
             want = pa.int32()
         elif field.name in INT16:
@@ -248,17 +291,27 @@ def assert_same_table(
     file's first row is unless a filter dropped it."""
     ctx = ctx or TimeContext()
     table = pq.read_table(parquet_path)
-    _check_schema(table, parquet_path)
     with csv_path.open(newline="", encoding="utf-8") as fh:
         rows = list(csv.reader(fh))
     header, body = rows[0], rows[1:]
+    first = first or (body[0][0] if body else None)
+    if first is not None:
+        kind = time_kind(ctx, first)
+    else:
+        # No row: the kind is the recording's, which a file another filter or the split
+        # emptied still states; only an empty recording leaves it empty.
+        raw = pq.ParquetFile(parquet_path).metadata.metadata or {}
+        kind = raw.get(b"aero1553.time_stamp", b"").decode()
+    _check_schema(table, parquet_path, kind)
+    _check_metadata(parquet_path, ctx, kind)
     assert table.column_names == header
     assert table.num_rows == len(body), (parquet_path.name, table.num_rows, len(body))
-    columns = [table.column(name).to_pylist() for name in header]
-    if body:
-        first = first or body[0][0]
-        kind = time_kind(ctx, first)
-        columns[0] = [time_text(ctx, kind, first, v) for v in columns[0]]
+    columns = [table.column(name).to_pylist() for name in header[1:]]
+    if first is not None:
+        micros = _time_column(table)
+        columns.insert(0, [time_text(ctx, kind, first, v) for v in micros])
+    else:
+        columns.insert(0, [])
     for r, row in enumerate(body):
         got = [_cell(name, column[r]) for name, column in zip(header, columns, strict=True)]
         if got != row:
@@ -412,7 +465,7 @@ def test_an_anchor_is_the_instant_python_reads(
     output = tmp_path / "out.parquet"
     argv = ["decode", str(recordings["freerun-small"]), "--format", "parquet"]
     assert main([*argv, "-o", str(output), "--time-anchor", anchor]) == 0
-    first = pq.read_table(output).column("TIME_STAMP")[0].as_py()
+    first = _time_column(pq.read_table(output))[0]
     want = datetime.fromisoformat(anchor.replace("z", "Z"))
     assert first == (want - EPOCH) // timedelta(microseconds=1)
 
@@ -623,7 +676,14 @@ def test_the_user_guide_example_is_what_the_decoder_writes(
     parquet = pq.ParquetFile(parquet_path)
     meta = parquet.metadata
     assert (meta.num_columns, meta.num_rows, meta.num_row_groups) == (46, 723, 1)
-    assert f"created_by: {meta.created_by}\n" in _doc_block(guide, "parquet-example-metadata")
+    documented_meta = _doc_block(guide, "parquet-example-metadata")
+    assert f"created_by: {meta.created_by}\n" in documented_meta
+    pairs = {k.decode(): v.decode() for k, v in (meta.metadata or {}).items()}
+    shown = documented_meta.split("\n\n", 1)[1].splitlines()
+    assert [line.split(":", 1)[0] for line in shown] == METADATA_KEYS
+    for line in shown[1:]:  # the version is the release's, not this build's
+        key, value = line.split(":", 1)
+        assert pairs[key] == value.strip(), key
     cmd = meta.row_group(0).column(36)
     assert cmd.path_in_schema == "CMD"
     assert (cmd.statistics.min, cmd.statistics.max, cmd.statistics.null_count) == (10256, 63970, 33)
@@ -647,9 +707,7 @@ def test_the_user_guide_time_stamp_values_are_the_decoders(
     for decode, value in documented.items():
         flags = [] if decode == "nothing" else decode.split()
         assert main([*argv, *flags]) == 0
-        first = pq.read_table(output).column("TIME_STAMP")[0].as_py()
-        if isinstance(first, datetime):
-            first = (first - EPOCH) // timedelta(microseconds=1)
+        first = _time_column(pq.read_table(output))[0]
         assert first == value, decode
     year_start = datetime(2024, 1, 1, tzinfo=UTC)
     assert year_start + timedelta(microseconds=documented["nothing"]) == datetime(

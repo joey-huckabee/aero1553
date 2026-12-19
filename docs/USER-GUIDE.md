@@ -667,11 +667,11 @@ print(df.loc[[0, 1, 58, 37], cols].to_string())
 
 <!-- parquet-example-table -->
 ```text
-             TIME_STAMP    RT   MSG   WD01   WD02  WD32   STAT    CMD MUX BUS     DELTA     ERROR  ERROR_CODE
-0   365:23:59:59.950175    15   11R   1024      0  <NA>  30720  31102  aa   B       0.0      <NA>        <NA>
-1   365:23:59:59.950382     5    0R   4660   <NA>  <NA>  10240  10256  aa   A       0.0      <NA>        <NA>
-58  365:23:59:59.958355    15   11R   1024   <NA>  <NA>   <NA>  31102  aa   A  0.000197     ERROR         286
-37  365:23:59:59.955876  <NA>  <NA>  43690  48059  <NA>   <NA>   <NA>  aa   A      <NA>  SPURIOUS        8193
+                         TIME_STAMP    RT   MSG   WD01   WD02  WD32   STAT    CMD MUX BUS     DELTA     ERROR  ERROR_CODE
+0  2024-12-30 23:59:59.950175+00:00    15   11R   1024      0  <NA>  30720  31102  aa   B       0.0      <NA>        <NA>
+1  2024-12-30 23:59:59.950382+00:00     5    0R   4660   <NA>  <NA>  10240  10256  aa   A       0.0      <NA>        <NA>
+58 2024-12-30 23:59:59.958355+00:00    15   11R   1024   <NA>  <NA>   <NA>  31102  aa   A  0.000197     ERROR         286
+37 2024-12-30 23:59:59.955876+00:00  <NA>  <NA>  43690  48059  <NA>   <NA>   <NA>  aa   A      <NA>  SPURIOUS        8193
 ```
 
 Reading it against the CSV:
@@ -684,7 +684,9 @@ Reading it against the CSV:
   a spurious record has no Command Word for -- `RT`, `MSG`, `STAT`, `CMD` and `DELTA`. The
   four vendor-empty columns (`TERM_NAME`, `IM_GAP`, `RCV_GAP`, `XMT_GAP`) are null on every
   row.
-- **`TIME_STAMP` is a number**, not the CSV's text: see the next section.
+- **`TIME_STAMP` is a timestamp**, not the CSV's text: with `--year 2024`, day 365 is
+  30 December 2024, in UTC. Without a year it would be a count of microseconds; see the
+  next section.
 - **Everything else is the CSV's text**: `MSG`, `MUX`, `BUS` and `ERROR`.
 - **The rows are the CSV's rows**, in its order: row 58 of one is row 58 of the other.
 
@@ -693,7 +695,7 @@ middle words left out:
 
 <!-- parquet-example-schema -->
 ```text
-TIME_STAMP: string
+TIME_STAMP: timestamp[us, tz=UTC]
 RT: int16
 MSG: string
 WD01: int32
@@ -712,22 +714,32 @@ ERROR: string
 ERROR_CODE: int32
 ```
 
-Every column is nullable. Impala and Hive see `RT` as `SMALLINT`, the words as `INT`, `DELTA`
-as `DOUBLE` and the rest as `STRING`.
+Every column is nullable. Impala and Hive see `TIME_STAMP` as `TIMESTAMP` (it would be
+`BIGINT` without `--year`), `RT` as `SMALLINT`, the words as `INT`, `DELTA` as `DOUBLE` and
+the rest as `STRING`.
 
 The file's own metadata (`pq.ParquetFile("rec.parquet").metadata`) says what wrote it and how
 it is laid out:
 
 <!-- parquet-example-metadata -->
 ```text
-created_by: tablekit 0.8.0
+created_by: tablekit 0.9.0
 num_columns: 46
 num_rows: 723
 num_row_groups: 1
 format_version: 1.0
+
+aero1553.version: 5.13.0
+aero1553.time_stamp: timestamp-utc
+aero1553.year: 2024
+aero1553.utc_offset: Z
+aero1553.time_anchor:
+aero1553.standard_tick_rate_hz:
 ```
 
-`created_by` names the version of tablekit's Parquet writer, not Aero1553's. A recording
+`created_by` names the version of tablekit's Parquet writer, not Aero1553's; the
+`aero1553.*` keys below it are the footer's key-value metadata, which say what `TIME_STAMP`
+holds and the settings behind it (`pq.ParquetFile("rec.parquet").metadata.metadata`). A recording
 longer than a row group (65,536 records by default) has one row group per 65,536 records.
 Each column of each row group is compressed (`ZSTD` by default), dictionary-encoded where
 values repeat, and carries its minimum, maximum and null count -- in this file `CMD` runs
@@ -894,7 +906,7 @@ Every key is in every file; a setting you did not give is the empty string:
 | `aero1553.version` | the decoder's version, e.g. `5.13.0` |
 | `aero1553.time_stamp` | the kind, from the table above; empty in a file with no records |
 | `aero1553.year` | `--year`, e.g. `2024` |
-| `aero1553.utc_offset` | `--utc-offset`, `Z` or `+HH:MM` / `-HH:MM` |
+| `aero1553.utc_offset` | `--utc-offset`, `Z` or `+HH:MM` / `-HH:MM`; `Z` when not given, since that is the offset applied |
 | `aero1553.time_anchor` | `--time-anchor`, as you wrote it |
 | `aero1553.standard_tick_rate_hz` | `--standard-tick-rate-hz` |
 
