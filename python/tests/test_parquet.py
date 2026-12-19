@@ -21,6 +21,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -346,3 +347,53 @@ def test_the_comparison_catches_one_changed_cell(
         csv.writer(fh, lineterminator="\n").writerows(rows)
     with pytest.raises(pytest.fail.Exception, match=column):
         assert_same_table(output.with_suffix(".parquet"), output)
+
+
+def _doc_block(text: str, marker: str) -> str:
+    """The ```text block that follows `marker` in a document."""
+    after = text.split(f"<!-- {marker} -->", 1)[1]
+    return after.split("```text\n", 1)[1].split("\n```", 1)[0]
+
+
+@pytest.mark.requirement("L1-OUT-005")
+@pytest.mark.requirement("L2-WRT-029")
+def test_the_user_guide_example_is_what_the_decoder_writes(
+    tmp_path: Path, recordings: dict[str, Path]
+) -> None:
+    """docs/USER-GUIDE.md "What a Parquet file looks like" shows real output: its CSV lines,
+    its pandas table, its schema and its metadata are regenerated here and must match."""
+    guide = (ROOT / "docs" / "USER-GUIDE.md").read_text(encoding="utf-8")
+    source = recordings["a-small"]
+    assert source.name == "golden.draw.data.1553.aa.unused.mie_irig"
+    csv_path, parquet_path = tmp_path / "rec.csv", tmp_path / "rec.parquet"
+    assert main(["decode", str(source), "-o", str(csv_path)]) == 0
+    assert main(["decode", str(source), "--format", "parquet", "-o", str(parquet_path)]) == 0
+    rows = [0, 1, 58, 37]
+
+    lines = csv_path.read_text(encoding="utf-8").splitlines()
+    assert _doc_block(guide, "parquet-example-csv").splitlines() == [
+        lines[0],
+        *(lines[i + 1] for i in rows),
+    ]
+
+    df = pd.read_parquet(parquet_path, dtype_backend="numpy_nullable")
+    cols = ["TIME_STAMP", "RT", "MSG", "WD01", "WD02", "WD32", "STAT", "CMD"]
+    cols += ["MUX", "BUS", "DELTA", "ERROR", "ERROR_CODE"]
+    assert _doc_block(guide, "parquet-example-table") == df.loc[rows, cols].to_string()
+
+    parquet = pq.ParquetFile(parquet_path)
+    schema = parquet.schema_arrow.to_string(show_schema_metadata=False).splitlines()
+    documented = (
+        "TIME_STAMP: string\n" + guide.split("TIME_STAMP: string\n", 1)[1].split("\n```")[0]
+    )
+    kept = [line for line in documented.splitlines() if not line.startswith("...")]
+    words = {f"WD{i:02d}: int32" for i in range(2, 32)}
+    assert kept == [line for line in schema if line not in words]
+
+    meta = parquet.metadata
+    assert (meta.num_columns, meta.num_rows, meta.num_row_groups) == (46, 723, 1)
+    assert f"created_by: {meta.created_by}\n" in guide
+    cmd = meta.row_group(0).column(36)
+    assert cmd.path_in_schema == "CMD"
+    assert (cmd.statistics.min, cmd.statistics.max, cmd.statistics.null_count) == (10256, 63970, 33)
+    assert cmd.compression == "ZSTD"
