@@ -211,15 +211,16 @@ def time_text(ctx: TimeContext, kind: str, first: str, value: int) -> str:
         return f"0x{value:08X}"
     if kind in ("irig-us-of-year", "freerun-us"):
         return _irig_text(value)
+    local = (EPOCH + timedelta(microseconds=value)).astimezone(ctx.zone())
+    clock = local.strftime("%H:%M:%S.%f")
+    if ctx.csv_format == "iso":
+        # A year's or an anchor's instant alike, shown at the offset (L2-WRT-030 clause 7).
+        zone = "Z" if ctx.utc_offset_minutes == 0 else local.strftime("%z")
+        zone = zone if zone == "Z" else f"{zone[:3]}:{zone[3:]}"
+        return local.strftime("%Y-%m-%dT") + clock + zone
+    if ctx.csv_format == "dom":
+        return f"{local.day:02d}:{clock}"
     if kind == "timestamp-utc":
-        local = (EPOCH + timedelta(microseconds=value)).astimezone(ctx.zone())
-        clock = local.strftime("%H:%M:%S.%f")
-        if ctx.csv_format == "iso":
-            zone = "Z" if ctx.utc_offset_minutes == 0 else local.strftime("%z")
-            zone = zone if zone == "Z" else f"{zone[:3]}:{zone[3:]}"
-            return local.strftime("%Y-%m-%dT") + clock + zone
-        if ctx.csv_format == "dom":
-            return f"{local.day:02d}:{clock}"
         return f"{local.timetuple().tm_yday}:{clock}"
     assert kind == "timestamp-anchored", kind
     since_anchor = value - ctx.anchor_micros()
@@ -430,6 +431,27 @@ GOLDEN_OPTIONS = {
         "--standard-tick-rate-hz",
         "1000000",
     ],
+    # L2-WRT-030 clause 7: the CSV's anchored text is the same instant, shown at the offset.
+    "anchored-iso": [
+        "--time-anchor",
+        "2026-07-11T15:00:00.25-05:30",
+        "--standard-tick-rate-hz",
+        "1000000",
+        "--output-time-format",
+        "iso",
+        "--utc-offset",
+        "+05:45",
+    ],
+    "anchored-dom": [
+        "--time-anchor",
+        "2026-12-31T23:59:59Z",
+        "--standard-tick-rate-hz",
+        "32768",
+        "--output-time-format",
+        "dom",
+        "--utc-offset",
+        "-09:00",
+    ],
     "anchored-before-1970": [
         "--time-anchor",
         "1969-12-31T23:59:59.999999Z",
@@ -449,7 +471,12 @@ def test_every_golden_decode_is_the_csv(
 ) -> None:
     """Each small golden recording, under each option that shapes the output."""
     flags = GOLDEN_OPTIONS[option]
-    if name in ("standard-small", "freerun-small") and "--output-time-format" in flags:
+    anchored = "--time-anchor" in flags
+    if (
+        name in ("standard-small", "freerun-small")
+        and "--output-time-format" in flags
+        and not anchored
+    ):
         pytest.skip("a calendar rendering of an unanchored clock is refused (L2-WRT-026)")
     if name in ("a-small", "b-small") and "--time-anchor" in flags:
         pytest.skip("an anchor on a calendar-locked clock is refused (L2-WRT-030)")

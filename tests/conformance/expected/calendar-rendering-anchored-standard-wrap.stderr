@@ -1,0 +1,2 @@
+WARN [aero1553::reader] non-monotonic timestamp at 0x46 for RT/MSG key 0x000F0B00: prev_us=4294963200 curr_us=4096 (further out-of-order occurrences for this key suppressed)
+WARN [aero1553::timebase] the Standard counter went backwards 1 time(s); each was taken as one wrap of the 32-bit counter, adding 2^32 ticks to TIME_STAMP

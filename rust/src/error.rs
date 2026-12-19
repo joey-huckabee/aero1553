@@ -454,8 +454,8 @@ impl fmt::Display for MieError {
             ),
             Self::TimeStampUnavailable { detail } => write!(
                 f,
-                "Cannot write the Parquet TIME_STAMP: {detail}. See docs/USER-GUIDE.md, \
-                 \"What TIME_STAMP holds in a Parquet file\"."
+                "Cannot place TIME_STAMP in time: {detail}. See docs/USER-GUIDE.md, \
+                 \"Anchoring a freerun or Standard recording\"."
             ),
             Self::IncompatibleMergeInputs {
                 file_index,

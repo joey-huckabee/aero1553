@@ -30,9 +30,8 @@ use super::{
     preflight_output,
 };
 use crate::error::{MieError, MieResult};
-use crate::log_warn;
 use crate::models::{Direction, MAX_DATA_WORDS, MieMessage, Timestamp};
-use crate::timebase::{TimeBase, TimeBaseError, TimeSettings, TimeStampKind};
+use crate::timebase::{Clock, TimeStampKind};
 
 /// The Parquet file's 46 columns: the CSV's ([`output_fields`]), with `TIME_STAMP` a number
 /// rather than text (L2-WRT-030) -- a UTC timestamp when `timestamp`, a plain integer
@@ -47,104 +46,58 @@ fn parquet_fields(timestamp: bool) -> Vec<Field> {
     fields
 }
 
-/// The typed `TIME_STAMP` one output's files share (L2-WRT-030): resolved at the first record
-/// written, from the recording's first record when the caller knows it, so a filter that drops
-/// the recording's start neither changes the kind nor moves an anchor.
-struct Clock<'a> {
-    settings: &'a TimeSettings,
-    /// The recording's first record's timestamp, set by the caller's reader before the first
-    /// record reaches the writer; `None`, or an empty cell, means the first record written.
-    start: Option<&'a Cell<Option<Timestamp>>>,
-    base: Option<TimeBase>,
+/// `msg`'s `TIME_STAMP` value (L2-WRT-030), from the output's shared [`Clock`]: resolved
+/// at the first record written, from the recording's first record when the caller knows it,
+/// so a filter that drops the recording's start neither changes the kind nor moves an anchor.
+fn time_value(clock: &mut Clock<'_>, msg: &MieMessage) -> MieResult<i64> {
+    clock
+        .value(&msg.timestamp)
+        .map_err(|e| MieError::TimeStampUnavailable {
+            detail: e.describe(msg.file_offset),
+        })
 }
 
-impl<'a> Clock<'a> {
-    fn new(settings: &'a TimeSettings, start: Option<&'a Cell<Option<Timestamp>>>) -> Self {
-        Self {
-            settings,
-            start,
-            base: None,
-        }
-    }
-
-    /// `msg`'s `TIME_STAMP` value.
-    fn value(&mut self, msg: &MieMessage) -> MieResult<i64> {
-        let failed = |e: TimeBaseError| MieError::TimeStampUnavailable {
-            detail: e.describe(msg.file_offset),
-        };
-        let base = match self.base.take() {
-            Some(base) => base,
-            None => {
-                let first = self.start.and_then(Cell::get).unwrap_or(msg.timestamp);
-                TimeBase::resolve(&first, self.settings).map_err(failed)?
-            }
-        };
-        self.base.insert(base).value(&msg.timestamp).map_err(failed)
-    }
-
-    /// The header a file of this output opens with: the schema, which follows the kind.
-    /// The header a file of this output opens with: the `TIME_STAMP` type its kind calls for,
-    /// and the footer metadata stating the kind and the settings behind it (L2-WRT-030
-    /// clauses 1 and 2). Every key is always written; a setting not given is empty, and so is
-    /// the kind of a file no record reached.
-    fn header(&self) -> Header {
-        let kind = self.base.as_ref().map(TimeBase::kind);
-        let timestamp = kind.is_some_and(TimeStampKind::is_timestamp);
-        let s = self.settings;
-        let metadata = [
-            ("aero1553.version", env!("CARGO_PKG_VERSION").to_owned()),
-            (
-                "aero1553.time_stamp",
-                kind.map_or_else(String::new, |k| k.as_str().to_owned()),
-            ),
-            (
-                "aero1553.year",
-                s.year.map_or_else(String::new, |y| y.to_string()),
-            ),
-            (
-                "aero1553.utc_offset",
-                crate::models::format_utc_offset(s.utc_offset_minutes),
-            ),
-            (
-                "aero1553.time_anchor",
-                s.anchor
-                    .as_ref()
-                    .map_or_else(String::new, |a| a.as_str().to_owned()),
-            ),
-            (
-                "aero1553.standard_tick_rate_hz",
-                s.standard_tick_rate_hz
-                    .map_or_else(String::new, |hz| hz.to_string()),
-            ),
-        ]
-        .into_iter()
-        .map(|(key, value)| (key.to_owned(), value))
-        .collect();
-        Header {
-            fields: parquet_fields(timestamp),
-            metadata,
-            timestamp,
-        }
-    }
-
-    /// One WARN for each thing the column holds that its kind does not promise.
-    fn report(&self) {
-        let Some(base) = &self.base else { return };
-        let freerun = base.freerun_in_locked();
-        if freerun > 0 {
-            log_warn!(
-                "{freerun} record(s) carry a freerun IRIG timestamp in a recording that began \
-                 calendar-locked: their TIME_STAMP is the card's free-running clock, which \
-                 carried on from the locked time and may have drifted from it"
-            );
-        }
-        let wraps = base.wraps();
-        if wraps > 0 {
-            log_warn!(
-                "the Standard counter went backwards {wraps} time(s); each was taken as one \
-                 wrap of the 32-bit counter, adding 2^32 ticks to TIME_STAMP"
-            );
-        }
+/// The header a file of this output opens with: the `TIME_STAMP` type its kind calls for,
+/// and the footer metadata stating the kind and the settings behind it (L2-WRT-030
+/// clauses 1 and 2). Every key is always written; a setting not given is empty, and so is
+/// the kind of a file no record reached.
+fn header(clock: &Clock<'_>) -> Header {
+    let kind = clock.kind();
+    let timestamp = kind.is_some_and(TimeStampKind::is_timestamp);
+    let s = clock.settings();
+    let metadata = [
+        ("aero1553.version", env!("CARGO_PKG_VERSION").to_owned()),
+        (
+            "aero1553.time_stamp",
+            kind.map_or_else(String::new, |k| k.as_str().to_owned()),
+        ),
+        (
+            "aero1553.year",
+            s.year.map_or_else(String::new, |y| y.to_string()),
+        ),
+        (
+            "aero1553.utc_offset",
+            crate::models::format_utc_offset(s.utc_offset_minutes),
+        ),
+        (
+            "aero1553.time_anchor",
+            s.anchor
+                .as_ref()
+                .map_or_else(String::new, |a| a.as_str().to_owned()),
+        ),
+        (
+            "aero1553.standard_tick_rate_hz",
+            s.standard_tick_rate_hz
+                .map_or_else(String::new, |hz| hz.to_string()),
+        ),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value))
+    .collect();
+    Header {
+        fields: parquet_fields(timestamp),
+        metadata,
+        timestamp,
     }
 }
 
@@ -487,7 +440,7 @@ impl<'s, W: Write + Send + 's> Sink<'s, W> {
             return Ok(());
         }
         self.opened = true;
-        let header = clock.header();
+        let header = header(clock);
         self.timestamp = header.timestamp;
         match self.encoder.take() {
             Some(Encoder::Unopened(out)) => {
@@ -650,7 +603,7 @@ where
         let mut clock = Clock::new(&parquet.time, start);
         let streamed = messages.into_iter().try_for_each(|m| {
             let m = m?;
-            let time = clock.value(&m)?;
+            let time = time_value(&mut clock, &m)?;
             sink.push(&m, time, &clock)
         });
         clock.report();
@@ -723,7 +676,7 @@ where
         let mut clock = Clock::new(&parquet.time, start);
         let streamed = messages.into_iter().try_for_each(|m| {
             let m = m?;
-            let time = clock.value(&m)?;
+            let time = time_value(&mut clock, &m)?;
             if m.error_label().is_empty() {
                 main.push(&m, time, &clock)
             } else {
@@ -759,6 +712,7 @@ mod tests {
     use super::super::tests::{error_msg, sample_msg};
     use super::*;
     use crate::models::{DeltaSeconds, IrigTimestamp};
+    use crate::timebase::TimeSettings;
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -871,8 +825,14 @@ mod tests {
             assert_eq!(names.join(","), super::super::CSV_HEADER.trim_end());
             for (r, m) in chunk.iter().enumerate() {
                 let mut csv = Vec::new();
-                super::super::render_message(&mut csv, m, crate::models::TimeRender::doy(), None)
-                    .unwrap();
+                super::super::render_message(
+                    &mut csv,
+                    m,
+                    crate::models::TimeRender::doy(),
+                    None,
+                    None,
+                )
+                .unwrap();
                 let csv = String::from_utf8(csv).unwrap();
                 let mut want: Vec<String> = csv.trim_end().split(',').map(str::to_string).collect();
                 // TIME_STAMP is the value pushed; [`Clock`]'s tests check what it holds.
@@ -904,11 +864,8 @@ mod tests {
 
         let none = TimeSettings::default();
         let mut clock = Clock::new(&none, None);
-        assert_eq!(clock.value(&m).unwrap(), us);
-        assert_eq!(
-            clock.base.as_ref().map(TimeBase::kind),
-            Some(TimeStampKind::IrigUsOfYear)
-        );
+        assert_eq!(time_value(&mut clock, &m).unwrap(), us);
+        assert_eq!(clock.kind(), Some(TimeStampKind::IrigUsOfYear));
 
         // 2024-01-01T00:00:00Z is 19723 days after the epoch.
         let year = TimeSettings {
@@ -916,7 +873,10 @@ mod tests {
             ..TimeSettings::default()
         };
         let mut clock = Clock::new(&year, None);
-        assert_eq!(clock.value(&m).unwrap(), 19_723 * 86_400_000_000 + us);
+        assert_eq!(
+            time_value(&mut clock, &m).unwrap(),
+            19_723 * 86_400_000_000 + us
+        );
 
         // A freerun start, noted by the reader before a filter dropped it, makes the file
         // anchored at that record, and the record written is measured from it.
@@ -937,11 +897,11 @@ mod tests {
             .unwrap()
             .utc_micros();
         let gap = if t.second == 0 { 0 } else { 1_000_000 };
-        assert_eq!(clock.value(&written).unwrap(), anchor + gap);
+        assert_eq!(time_value(&mut clock, &written).unwrap(), anchor + gap);
         // An empty cell -- the caller noted nothing -- falls back to the first written.
         let empty = Cell::new(None);
         let mut clock = Clock::new(&anchored, Some(&empty));
-        assert_eq!(clock.value(&written).unwrap(), anchor);
+        assert_eq!(time_value(&mut clock, &written).unwrap(), anchor);
     }
 
     /// A record the year cannot place fails the decode, which commits nothing and leaves

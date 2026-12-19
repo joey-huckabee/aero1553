@@ -94,7 +94,8 @@ DECODE OPTIONS:
                                         vendor rendering; iso
                                         YYYY-MM-DDTHH:MM:SS.uuuuuu plus zone;
                                         dom DD:HH:MM:SS.uuuuuu. iso and dom
-                                        need a year. L2-WRT-025
+                                        need a year, or --time-anchor.
+                                        L2-WRT-025
   --year YYYY                           Calendar year used to resolve the IRIG
                                         day-of-year field (range 1..=9999). An
                                         MIE file carries no year, so iso and
@@ -106,11 +107,12 @@ DECODE OPTIONS:
                                         what the recording could not. L2-WRT-025
   --time-anchor YYYY-MM-DDTHH:MM:SS[.ffffff](Z|+HH:MM|-HH:MM)
                                         Real time of the recording's first
-                                        record. Makes a freerun IRIG or
-                                        Standard (with --standard-tick-rate-hz)
-                                        recording's Parquet TIME_STAMP a
-                                        timestamp. Single input only.
-                                        L2-WRT-030
+                                        record, for a freerun IRIG or Standard
+                                        (with --standard-tick-rate-hz)
+                                        recording: dates its iso and dom CSV
+                                        text, shown at --utc-offset, and makes
+                                        its Parquet TIME_STAMP a timestamp.
+                                        Single input only. L2-WRT-030
   --detect-records N                    Records probed by timestamp-
                                         format auto-detection (1..=32,
                                         default 8). L2-DEC-015.
@@ -1715,7 +1717,9 @@ fn resolve_config(globals: &GlobalArgs) -> Result<DecoderConfig, CliError> {
 /// or the reverse. It runs before the output is opened, so a run that cannot
 /// produce the requested dates writes nothing at all.
 fn resolve_time_render(cfg: &DecoderConfig) -> Result<TimeRender, CliError> {
-    if cfg.output_time_format.needs_calendar() && cfg.year.is_none() {
+    // L2-WRT-030: an anchor names a whole instant, year included, so a calendar
+    // rendering of an anchored recording needs no --year.
+    if cfg.output_time_format.needs_calendar() && cfg.year.is_none() && cfg.time_anchor.is_none() {
         return Err(CliError::usage(format!(
             "--output-time-format {} needs a calendar year, and an MIE recording \
              does not carry one: IRIG-B encodes day-of-year but not the year. \
@@ -1723,6 +1727,17 @@ fn resolve_time_render(cfg: &DecoderConfig) -> Result<TimeRender, CliError> {
              (--output-time-format doy needs no year.)",
             cfg.output_time_format.as_str()
         )));
+    }
+    if let Some(anchor) = &cfg.time_anchor
+        && cfg.output_format != "parquet"
+        && !cfg.output_time_format.needs_calendar()
+    {
+        crate::log_warn!(
+            "the time anchor {} has no effect on --output-time-format doy, which writes \
+             the recording's own clock as the vendor does; use iso or dom, or --format \
+             parquet, to place the recording on the calendar",
+            quote(anchor.as_str())
+        );
     }
     // Both values were range-checked as they were parsed; building through the
     // checked constructor keeps that true of a configuration assembled in code.
@@ -2126,6 +2141,8 @@ fn run_decode(globals: GlobalArgs, mut args: DecodeArgs) -> Result<u8, CliError>
         no_clobber: cfg.no_clobber,
         allow_partial: cfg.allow_partial,
         time_render,
+        time_anchor: cfg.time_anchor.clone(),
+        standard_tick_rate_hz: cfg.standard_tick_rate_hz,
     };
 
     // One input → the single-file path; two or more → the time-sorted k-way
@@ -2274,9 +2291,6 @@ where
     I: Iterator<Item = crate::error::MieResult<crate::models::MieMessage>>,
 {
     let error_mode = cfg.error_mode;
-    // Only Parquet types TIME_STAMP from the recording's start (L2-WRT-030).
-    #[cfg(not(feature = "parquet"))]
-    let _ = start;
     // L2-WRT-029: Parquet. Its rows are gathered on this thread; `--threads`
     // above 0 encodes each file's row groups on a thread of its own. `decode`
     // refused a Parquet run without `-o` before opening any input.
@@ -2323,21 +2337,20 @@ where
                 // ignores the path-safety fields on its stdout branch -- but
                 // rebuilding a default here silently dropped `time_render`, and
                 // would silently drop the next option added too.
-                write_csv_threaded(messages, None, write_opts, threads)
+                write_csv_threaded(messages, None, write_opts, threads, start)
             }
-            Some(out) => {
-                write_csv_split_threaded(messages, out, write_opts, threads).inspect(|outcome| {
+            Some(out) => write_csv_split_threaded(messages, out, write_opts, threads, start)
+                .inspect(|outcome| {
                     log_info!(
                         "wrote {} messages + {} errors to {}",
                         outcome.normal_count,
                         outcome.error_count,
                         crate::text::show(&out)
                     );
-                })
-            }
+                }),
         }
     } else {
-        write_csv_threaded(messages, output, write_opts, threads)
+        write_csv_threaded(messages, output, write_opts, threads, start)
     }
 }
 

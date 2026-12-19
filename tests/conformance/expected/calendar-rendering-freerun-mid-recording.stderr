@@ -1,0 +1,3 @@
+WARN [aero1553::reader] IRIG day-of-year is being resolved into calendar dates, and that field has a known firmware-dependent discrepancy on some DDC cards (hour/minute/second/microsecond are unaffected). Verify your card model against vendor CSV before relying on these dates -- see docs/VENDOR-CSV-DIFFS.md section 5
+WARN [aero1553::reader] freerun timestamp at 0x48
+WARN [aero1553::timebase] 1 record(s) carry a freerun IRIG timestamp in a recording that began calendar-locked: their TIME_STAMP is the card's free-running clock, which carried on from the locked time and may have drifted from it

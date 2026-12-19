@@ -502,13 +502,14 @@ class MieCalendarUnavailableError(MieFileError):
 
 
 class MieTimeStampUnavailableError(MieFileError):
-    """Raised when a Parquet ``TIME_STAMP`` cannot be typed as asked (L2-WRT-030).
+    """Raised when ``TIME_STAMP`` cannot be placed in time as asked (L2-WRT-030).
 
     A time anchor was given for a calendar-locked recording, whose own clock is
     real time, or for a Standard one without a tick rate; a record's day-of-year
-    does not exist in the configured year; or an anchored value left the range a
-    timestamp holds. Raised at the first record, or at the offending one, before
-    anything is committed.
+    does not exist in the configured year (Parquet); or an anchored value left
+    the years 1 to 9999. Raised by a Parquet file's typed ``TIME_STAMP`` and by
+    the CSV's anchored ``iso`` / ``dom`` renderings, at the first record or at
+    the offending one, before anything is committed.
 
     Maps to exit class 2 in the CLI, as :class:`MieCalendarUnavailableError`.
 
@@ -519,8 +520,8 @@ class MieTimeStampUnavailableError(MieFileError):
     def __init__(self, detail: str) -> None:
         self.detail = detail
         super().__init__(
-            f"Cannot write the Parquet TIME_STAMP: {detail}. See docs/USER-GUIDE.md, "
-            f'"What TIME_STAMP holds in a Parquet file".'
+            f"Cannot place TIME_STAMP in time: {detail}. See docs/USER-GUIDE.md, "
+            f'"Anchoring a freerun or Standard recording".'
         )
 
 

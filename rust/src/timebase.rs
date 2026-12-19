@@ -435,6 +435,128 @@ fn since_day_one(t: &IrigTimestamp) -> i64 {
         + i64::from(t.microsecond % 1_000_000)
 }
 
+/// The date of the day `days` after 1970-01-01 (negative before it), proleptic Gregorian:
+/// Howard Hinnant's `civil_from_days`, the inverse of [`days_from_civil`].
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_from_march = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
+    let month = if month_from_march < 10 {
+        month_from_march + 3
+    } else {
+        month_from_march - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+/// An instant as the CSV's `iso` or `dom` text, shown at `offset_minutes` from UTC: `iso` is
+/// `YYYY-MM-DDTHH:MM:SS.uuuuuu` and the zone, `dom` is `DD:HH:MM:SS.uuuuuu` (L2-WRT-025).
+/// `None` when the local date falls outside the years 1 to 9999, which `iso` cannot write.
+#[must_use]
+pub(crate) fn instant_text(micros: i64, offset_minutes: i16, iso: bool) -> Option<String> {
+    let local = micros.checked_add(i64::from(offset_minutes) * 60_000_000)?;
+    let days = local.div_euclid(MICROS_PER_DAY);
+    let of_day = local.rem_euclid(MICROS_PER_DAY);
+    let (year, month, day) = civil_from_days(days);
+    if !(i64::from(YEAR_MIN)..=i64::from(YEAR_MAX)).contains(&year) {
+        return None;
+    }
+    let seconds = of_day / 1_000_000;
+    let (h, m, s, u) = (
+        seconds / 3_600,
+        seconds / 60 % 60,
+        seconds % 60,
+        of_day % 1_000_000,
+    );
+    Some(if iso {
+        format!(
+            "{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}.{u:06}{}",
+            crate::models::format_utc_offset(offset_minutes)
+        )
+    } else {
+        format!("{day:02}:{h:02}:{m:02}:{s:02}.{u:06}")
+    })
+}
+
+/// A [`TimeBase`] resolved at the first record a writer sees, from the recording's first
+/// record when the caller noted it (L2-WRT-030): so a filter that drops the recording's
+/// start neither changes the kind nor moves an anchor. Lives on the decoding thread: a
+/// Standard counter's wraps are counted in record order.
+pub(crate) struct Clock<'a> {
+    settings: &'a TimeSettings,
+    /// The recording's first timestamp, set by the caller's reader before the first record
+    /// reaches the writer; `None`, or an empty cell, means the first record seen.
+    start: Option<&'a std::cell::Cell<Option<Timestamp>>>,
+    base: Option<TimeBase>,
+}
+
+impl<'a> Clock<'a> {
+    pub(crate) fn new(
+        settings: &'a TimeSettings,
+        start: Option<&'a std::cell::Cell<Option<Timestamp>>>,
+    ) -> Self {
+        Self {
+            settings,
+            start,
+            base: None,
+        }
+    }
+
+    /// The value of a record with timestamp `ts`, resolving the kind at the first.
+    ///
+    /// # Errors
+    ///
+    /// As [`TimeBase::resolve`] and [`TimeBase::value`].
+    pub(crate) fn value(&mut self, ts: &Timestamp) -> Result<i64, TimeBaseError> {
+        let base = match self.base.take() {
+            Some(base) => base,
+            None => {
+                let first = self.start.and_then(std::cell::Cell::get).unwrap_or(*ts);
+                TimeBase::resolve(&first, self.settings)?
+            }
+        };
+        self.base.insert(base).value(ts)
+    }
+
+    /// The settings the clock resolves with (the Parquet footer states them).
+    #[cfg(feature = "parquet")]
+    pub(crate) fn settings(&self) -> &'a TimeSettings {
+        self.settings
+    }
+
+    /// The kind, once a record has resolved it.
+    pub(crate) fn kind(&self) -> Option<TimeStampKind> {
+        self.base.as_ref().map(TimeBase::kind)
+    }
+
+    /// One WARN for each thing the values hold that the kind does not promise: freerun
+    /// records in a recording that began calendar-locked, and Standard counter wraps.
+    pub(crate) fn report(&self) {
+        let Some(base) = &self.base else { return };
+        let freerun = base.freerun_in_locked();
+        if freerun > 0 {
+            crate::log_warn!(
+                "{freerun} record(s) carry a freerun IRIG timestamp in a recording that began \
+                 calendar-locked: their TIME_STAMP is the card's free-running clock, which \
+                 carried on from the locked time and may have drifted from it"
+            );
+        }
+        let wraps = base.wraps();
+        if wraps > 0 {
+            crate::log_warn!(
+                "the Standard counter went backwards {wraps} time(s); each was taken as one \
+                 wrap of the 32-bit counter, adding 2^32 ticks to TIME_STAMP"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -667,5 +789,54 @@ mod tests {
             "past the wrap: 20 ticks at 10 MHz"
         );
         assert_eq!(base.wraps(), 1);
+    }
+
+    #[test]
+    fn civil_from_days_inverts_days_from_civil() {
+        // Every day from 0001-01-01 to 9999-12-31, both sides of 1970.
+        let (first, last) = (days_from_civil(1, 1, 1), days_from_civil(9999, 12, 31));
+        for days in first..=last {
+            let (y, m, d) = civil_from_days(days);
+            assert_eq!(days_from_civil(y, m, d), days, "day {days}");
+            assert!((1..=12).contains(&m) && (1..=31).contains(&d), "day {days}");
+        }
+        assert_eq!(civil_from_days(-1), (1969, 12, 31));
+        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+    }
+
+    #[test]
+    fn instant_text_shows_the_instant_at_the_offset() {
+        let at = |y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64, u: i64| {
+            (days_from_civil(y, mo, d) * 86_400 + h * 3_600 + mi * 60 + s) * 1_000_000 + u
+        };
+        let t = at(2026, 7, 11, 15, 0, 0, 250_000);
+        assert_eq!(
+            instant_text(t, 0, true).unwrap(),
+            "2026-07-11T15:00:00.250000Z"
+        );
+        assert_eq!(instant_text(t, 0, false).unwrap(), "11:15:00:00.250000");
+        assert_eq!(
+            instant_text(t, -540, true).unwrap(),
+            "2026-07-11T06:00:00.250000-09:00"
+        );
+        // The offset moves the local date, and the day of month with it.
+        assert_eq!(instant_text(t, 600, false).unwrap(), "12:01:00:00.250000");
+        // Before 1970, a negative count: the microseconds still count forwards.
+        assert_eq!(
+            instant_text(-1, 0, true).unwrap(),
+            "1969-12-31T23:59:59.999999Z"
+        );
+        // The years 1 and 9999 are the edges, judged in local time.
+        let first = at(1, 1, 1, 0, 0, 0, 0);
+        assert_eq!(
+            instant_text(first, 0, true).unwrap(),
+            "0001-01-01T00:00:00.000000Z"
+        );
+        assert_eq!(instant_text(first - 1, 0, true), None);
+        assert_eq!(instant_text(first, -1, false), None);
+        let last = at(9999, 12, 31, 23, 59, 59, 999_999);
+        assert!(instant_text(last, 0, true).is_some());
+        assert_eq!(instant_text(last, 1, true), None);
+        assert_eq!(instant_text(i64::MAX, 1, true), None);
     }
 }

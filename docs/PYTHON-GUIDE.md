@@ -486,6 +486,33 @@ except MieCalendarUnavailableError:
 (The [table functions](#12-time) mark such a record as having no date instead
 of refusing the whole table.)
 
+A freerun or Standard recording has no calendar time of its own. If you know
+when it started, give that as `time_anchor`, the real time of its first record
+(and, for Standard, `standard_tick_rate_hz`): `ISO` and `DOM` then show each
+record's instant at `utc_offset_minutes`. A malformed anchor raises
+`ValueError`. See the User Guide, "Anchoring a freerun or Standard recording".
+
+```python
+import csv
+import io
+
+from aero1553 import MieFileReader
+from aero1553.models import OutputTimeFormat, TimeRender
+from aero1553.writer import WriteOptions, write_csv
+
+opts = WriteOptions(
+    time_render=TimeRender(format=OutputTimeFormat.ISO, utc_offset_minutes=-300),
+    time_anchor="2026-07-11T15:00:00Z",
+)
+buffer = io.StringIO()
+write_csv(MieFileReader("freerun.mie"), buffer, opts)
+print(next(csv.DictReader(io.StringIO(buffer.getvalue())))["TIME_STAMP"])
+```
+
+```text
+2026-07-11T10:00:00.000000-05:00
+```
+
 ### One row at a time
 
 `message_to_row` gives one record as a dict keyed by CSV column -- the exact

@@ -1779,6 +1779,54 @@
       "config": "configs/invalid-time-anchor.toml"
     },
     {
+      "name": "calendar-rendering-anchored-freerun",
+      "input": "inputs/merge-freerun.hex",
+      "expected": "expected/calendar-rendering-anchored-freerun.csv",
+      "args": [
+        "--output-time-format",
+        "iso",
+        "--time-anchor",
+        "2026-07-11T10:00:00-05:00",
+        "--utc-offset",
+        "+02:00"
+      ]
+    },
+    {
+      "name": "calendar-rendering-anchored-standard-wrap",
+      "input": "inputs/standard-wrap.hex",
+      "expected": "expected/calendar-rendering-anchored-standard-wrap.csv",
+      "args": [
+        "--input-time-format",
+        "standard",
+        "--standard-tick-rate-hz",
+        "1000000",
+        "--output-time-format",
+        "iso",
+        "--time-anchor",
+        "2026-07-11T15:00:00Z"
+      ]
+    },
+    {
+      "name": "calendar-rendering-freerun-mid-recording",
+      "input": "inputs/locked-then-freerun.hex",
+      "expected": "expected/calendar-rendering-freerun-mid-recording.csv",
+      "args": [
+        "--output-time-format",
+        "iso",
+        "--year",
+        "2026"
+      ]
+    },
+    {
+      "name": "time-anchor-has-no-effect-on-doy",
+      "input": "inputs/merge-freerun.hex",
+      "expected": "expected/time-anchor-has-no-effect-on-doy.csv",
+      "args": [
+        "--time-anchor",
+        "2026-07-11T15:00:00Z"
+      ]
+    },
+    {
       "name": "time-anchor-on-a-merge",
       "inputs": [
         "inputs/merge-a.hex",

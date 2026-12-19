@@ -316,16 +316,30 @@ aero1553 decode flight.mie -o out.csv --output-time-format iso \
 # 2026-07-11T15:54:50.456225-05:00,15,11R,...
 ```
 
-The offset is a **designator only** — it never shifts the time fields.
+For a calendar-locked recording the offset is a **designator only** — it never
+shifts the time fields: they are the recorder's clock, and the offset says which
+zone that clock kept.
+
+**Freerun IRIG and Standard recordings** have no calendar time of their own. Give
+the real time of the recording's first record with `--time-anchor` (and, for
+Standard, the counter's rate) and `iso` and `dom` place every record in time; see
+[Anchoring a freerun or Standard recording](#anchoring-a-freerun-or-standard-recording).
 
 **When it is refused.** A calendar date is not always available, and the decoder
 refuses rather than inventing one (exit 2 in each case):
 
-- a **Standard** recording — a free-running counter has no epoch;
-- a **freerun IRIG** recording — the card had no IRIG-B lock, so its fields are
-  relative and would render as a perfectly ordinary, meaningless date;
+- a **Standard** recording without `--time-anchor` and `--standard-tick-rate-hz` —
+  a free-running counter has no epoch;
+- a **freerun IRIG** recording without `--time-anchor` — the card had no IRIG-B
+  lock, so its fields are relative and would render as a perfectly ordinary,
+  meaningless date;
 - **day-of-year 366 against a common year** — which fails the whole run, because
   it means the year you supplied is not the year the recording is from.
+
+**A recording that lost IRIG-B lock part-way** — it began calendar-locked, and
+later records carry the freerun flag — is rendered as it reads: the card's
+oscillator carried on from the locked time, so those records are dated by it, and
+the decoder WARNs once with how many there were. They may have drifted.
 
 **In a config file**, so a site sets it once:
 
@@ -340,6 +354,73 @@ utc_offset = "Z"
 > DDC vendor CSV. If you validate against vendor output, keep the default — and
 > if a site config sets `iso`, override it with `--output-time-format doy` for
 > that run. See [`VENDOR-CSV-DIFFS.md`](VENDOR-CSV-DIFFS.md) §3c.
+
+#### Anchoring a freerun or Standard recording
+
+A freerun IRIG recording's clock measures the time between records exactly but
+does not say when anything happened; a Standard counter does not even say how long
+a tick is. If you know when the recording started — from a test log, a second
+recorder, a range timeline — give that time as an **anchor**, the real time of
+the recording's first record:
+
+```bash
+# Freerun IRIG
+aero1553 decode rec.mie -o rec.csv --output-time-format iso \
+    --time-anchor 2026-07-11T15:00:00Z
+# 2026-07-11T15:00:00.000000Z,...  then each record's distance from the first, added
+
+# Standard: the anchor and the counter's rate
+aero1553 decode counter.mie -o counter.csv --output-time-format iso \
+    --time-anchor 2026-07-11T15:00:00Z --standard-tick-rate-hz 1000000
+```
+
+Every record is then the anchor plus its distance from the first record, measured
+on the card's clock (for Standard, the ticks converted at your rate and rounded
+half away from zero to the microsecond, as `DELTA` is). That distance is exact;
+how true the result is depends on how well you know the start and how far the
+card's oscillator drifted over the recording. The same anchor gives a Parquet
+file real timestamps (see
+[What TIME_STAMP holds in a Parquet file](#what-time_stamp-holds-in-a-parquet-file)).
+
+**The anchor's format** is `YYYY-MM-DDTHH:MM:SS`, then optionally `.` and one to six
+fraction digits, then a zone: `Z`, or `+HH:MM` / `-HH:MM`. Any offset works, and the instant
+is what counts: `2026-07-11T10:00:00-05:00` and `2026-07-11T15:00:00Z` are the same anchor.
+The decoder checks it strictly and says what is wrong: the date must exist
+(`2026-02-29` does not), the time must be below `24:00:00`, and **the zone is required**,
+because a time without one is not a point in time. A bad anchor is a usage error (exit `4`)
+on the command line and a config error (exit `5`) in a config file
+(`output.time_anchor`).
+
+**In the CSV, an anchored time is shown at `--utc-offset`** (`Z`, UTC, without
+one). Unlike a calendar-locked recording's, an anchored time is an instant, so the
+offset converts it: `--time-anchor 2026-07-11T15:00:00Z --utc-offset -05:00`
+shows the first record as `2026-07-11T10:00:00.000000-05:00`, and `dom` as
+`11:10:00:00.000000`. The zone you wrote the anchor in does not matter, only the
+instant it names.
+
+**`doy` ignores the anchor.** It is the vendor's text, the card's own clock; with
+an anchor and `doy` the decoder WARNs that the anchor has no effect.
+
+**"The first record" is the recording's first, before any filter.** An anchor names when the
+recording started, so `--include-rts 5` does not move every time to the first RT 5 record.
+
+**An anchor is refused where it cannot be right:**
+
+- on a **calendar-locked** recording (exit `2`): its own clock is already real time, and an
+  anchor that disagreed with it would be wrong one way or the other. Give `--year` instead.
+- on a **Standard** recording without `--standard-tick-rate-hz` (exit `2`): ticks
+  without a rate are not a length of time.
+- on a **merge** of two or more inputs (exit `4`, before anything is read): a merge's inputs
+  are calendar-locked IRIG, and an anchor names when *one* recording started.
+- where a record would fall **outside the years 1 to 9999** (exit `2`), naming the record.
+
+A year given for a freerun or Standard recording has no effect.
+
+**A Standard counter that wraps.** A 32-bit counter at 1 MHz wraps every 71.6
+minutes. When a reading is below the one before it, the decoder takes that as one
+wrap and adds 2^32 ticks, so time keeps moving forward, and WARNs once with the
+count of wraps. If your recorder can reset its counter mid-recording, check that
+WARN.
 
 ### Site-wide configuration
 
@@ -869,32 +950,12 @@ timestamp.
   aero1553 decode rec.mie --format parquet -o rec.parquet --time-anchor 2026-07-11T15:00:00Z
   ```
 
-  Every record is then the anchor plus its distance from the first record, measured on the
-  card's clock. That distance is exact; how true the result is depends on how well you know
-  the start and how far the card's oscillator drifted over the recording.
 - **Standard: give an anchor and the counter's rate**, `--time-anchor ... --standard-tick-rate-hz HZ`.
-  An anchor without a rate is refused (exit `2`): ticks without a rate are not a length of
-  time.
 
-**The anchor's format** is `YYYY-MM-DDTHH:MM:SS`, then optionally `.` and one to six
-fraction digits, then a zone: `Z`, or `+HH:MM` / `-HH:MM`. Any offset works, and the instant
-is what counts: `2026-07-11T10:00:00-05:00` and `2026-07-11T15:00:00Z` are the same anchor.
-The decoder checks it strictly and says what is wrong: the date must exist
-(`2026-02-29` does not), the time must be below `24:00:00`, and **the zone is required**,
-because a time without one is not a point in time. A bad anchor is a usage error (exit `4`)
-on the command line and a config error (exit `5`) in a config file.
-
-**"The first record" is the recording's first, before any filter.** An anchor names when the
-recording started, so `--include-rts 5` does not move every time to the first RT 5 record.
-
-**An anchor is refused where it cannot be right:**
-
-- on a **calendar-locked** recording (exit `2`): its own clock is already real time, and an
-  anchor that disagreed with it would be wrong one way or the other. Give `--year` instead.
-- on a **merge** of two or more inputs (exit `4`, before anything is read): a merge's inputs
-  are calendar-locked IRIG, and an anchor names when *one* recording started.
-
-A year given for a freerun or Standard recording has no effect on its `TIME_STAMP`.
+The anchor works exactly as it does for the CSV -- its format, "the first record" before any
+filter, where it is refused, and how a Standard counter's wraps are counted are all in
+[Anchoring a freerun or Standard recording](#anchoring-a-freerun-or-standard-recording).
+The Parquet value is always UTC; `--utc-offset` does not change an anchored file's values.
 
 ##### Knowing which kind a file holds
 
@@ -953,10 +1014,8 @@ df["TIME"] = pd.Timestamp("2024-01-01", tz="UTC") + pd.to_timedelta(df.TIME_STAM
   through): their fields are used as they read, since the card's oscillator carried on from
   the locked time, and the decoder WARNs once with how many there were. They may have
   drifted.
-- **A Standard counter that wraps.** A 32-bit counter at 1 MHz wraps every 71.6 minutes.
-  When a reading is below the one before it, an anchored file takes that as one wrap and
-  adds 2^32 ticks, so time keeps moving forward; the decoder WARNs once with the count of
-  wraps. If your recorder can reset its counter mid-recording, check that WARN.
+- **A Standard counter that wraps.** An anchored file counts each backward step as one
+  wrap of the 32-bit counter, with one WARN, as the CSV does.
 - **Day 0** appears only on a freerun clock. In a `freerun-us` file it is negative.
 - **The IRIG day-of-year discrepancy.** Some DDC firmware reports the day of year
   differently from the vendor's CSV (see [VENDOR-CSV-DIFFS.md](VENDOR-CSV-DIFFS.md)

@@ -23,7 +23,7 @@ use crate::models::{
     CalendarError, IrigTimestamp, MAX_DATA_WORDS, MieMessage, OutputTimeFormat, TimeRender,
     Timestamp,
 };
-use crate::parallel::render_all;
+use crate::parallel::{Block, render_all};
 pub use crate::parallel::{THREADS_MAX, THREADS_MIN, default_threads};
 use crate::{log_info, log_warn};
 use tablekit::{DataType, Field};
@@ -549,6 +549,11 @@ pub struct CsvWriter<W: Write> {
     /// L2-WRT-025: how the `TIME_STAMP` column is rendered. Defaults to
     /// day-of-year; set with [`CsvWriter::with_time_render`].
     time_render: TimeRender,
+    /// L2-WRT-030: the anchor and tick rate [`CsvWriter::write_messages`] places
+    /// a freerun or Standard recording on the calendar with; set with
+    /// [`CsvWriter::with_time_anchor`].
+    time_anchor: Option<crate::timebase::TimeAnchor>,
+    standard_tick_rate_hz: Option<f64>,
     /// One row, rendered before any of it is written; reused across rows.
     row: Vec<u8>,
 }
@@ -565,10 +570,29 @@ impl<W: Write> CsvWriter<W> {
             rows_written: 0,
             destination: destination.into(),
             time_render: TimeRender::doy(),
+            time_anchor: None,
+            standard_tick_rate_hz: None,
             row: Vec::with_capacity(512),
         };
         w.write_str(CSV_HEADER)?;
         Ok(w)
+    }
+
+    /// The real time of the recording's first record, and the Standard
+    /// counter's rate, with which [`CsvWriter::write_messages`] renders a
+    /// freerun IRIG or Standard recording as `iso` or `dom` (L2-WRT-030).
+    /// The first record is the first `write_messages` is given.
+    /// [`CsvWriter::write_message`], which sees one record at a time, does not
+    /// use them.
+    #[must_use]
+    pub fn with_time_anchor(
+        mut self,
+        anchor: Option<crate::timebase::TimeAnchor>,
+        standard_tick_rate_hz: Option<f64>,
+    ) -> Self {
+        self.time_anchor = anchor;
+        self.standard_tick_rate_hz = standard_tick_rate_hz;
+        self
     }
 
     /// Select the `TIME_STAMP` rendering (L2-WRT-025).
@@ -589,7 +613,7 @@ impl<W: Write> CsvWriter<W> {
     /// treat it as a clean exit (L2-WRT-018).
     pub fn write_message(&mut self, msg: &MieMessage) -> MieResult<()> {
         self.row.clear();
-        render_message(&mut self.row, msg, self.time_render, None)?;
+        render_message(&mut self.row, msg, self.time_render, None, None)?;
         self.out
             .write_all(&self.row)
             .map_err(|source| MieError::WriterError {
@@ -601,9 +625,9 @@ impl<W: Write> CsvWriter<W> {
     }
 
     /// Write every message of `messages`, rendering rows on `threads` worker
-    /// threads (L2-WRT-027; `0` renders on this thread). The output is
-    /// byte-identical to calling [`CsvWriter::write_message`] for each message
-    /// in turn, and so is the failure behaviour: the first error -- from the
+    /// threads (L2-WRT-027; `0` renders on this thread). Without a time anchor
+    /// the output is byte-identical to calling [`CsvWriter::write_message`] for
+    /// each message in turn, and so is the failure behaviour: the first error -- from the
     /// stream, from rendering, or from the destination -- is returned after
     /// every row before it has been written, and nothing after it is pulled.
     ///
@@ -620,9 +644,22 @@ impl<W: Write> CsvWriter<W> {
         I: IntoIterator<Item = MieResult<MieMessage>>,
     {
         let render = self.time_render;
-        render_all(messages, render, false, threads, |block| {
+        let settings = crate::timebase::TimeSettings {
+            year: render.year,
+            utc_offset_minutes: render.utc_offset_minutes,
+            anchor: self.time_anchor.clone(),
+            standard_tick_rate_hz: self.standard_tick_rate_hz,
+        };
+        let mut clock = crate::timebase::Clock::new(&settings, None);
+        let instant = render
+            .format
+            .needs_calendar()
+            .then_some(|m: &MieMessage| csv_instant(&mut clock, m));
+        let result = render_all(messages, render, instant, false, threads, |block| {
             self.write_rendered(&block.main, block.main_rows)
-        })
+        });
+        clock.report();
+        result
     }
 
     /// Write `rows` rows already rendered by [`render_message`] as one block.
@@ -687,12 +724,14 @@ pub(crate) fn describe_calendar_error(err: CalendarError, file_offset: u64) -> S
         ),
         CalendarError::NotCalendarLocked => "this recording uses the Standard \
              timestamp encoding, a free-running counter with no epoch. No year \
-             places it on a calendar"
+             places it on a calendar; --time-anchor with --standard-tick-rate-hz \
+             does"
             .to_string(),
         CalendarError::FreerunNotAnchored => format!(
             "the record at offset 0x{file_offset:X} carries a freerun IRIG \
              timestamp -- the card had no valid IRIG-B lock, so its day and time \
-             fields are relative rather than calendar-anchored"
+             fields are relative rather than calendar-anchored; --time-anchor \
+             places them"
         ),
     }
 }
@@ -761,13 +800,29 @@ pub(crate) fn render_message<'a>(
     row: &mut Vec<u8>,
     msg: &'a MieMessage,
     render: TimeRender,
+    instant: Option<i64>,
     mux: Option<&mut MuxCells<'a>>,
 ) -> MieResult<()> {
     let formatted =
-        match msg.timestamp {
+        match (instant, msg.timestamp) {
+            // A calendar rendering's instant, computed on the decoding thread (L2-WRT-030).
+            (Some(micros), _) => Some(
+                crate::timebase::instant_text(
+                    micros,
+                    render.utc_offset_minutes,
+                    render.format == OutputTimeFormat::Iso,
+                )
+                .ok_or_else(|| MieError::TimeStampUnavailable {
+                    detail: format!(
+                        "the record at offset 0x{:X} falls outside the years 1 to 9999 at \
+                     this UTC offset",
+                        msg.file_offset
+                    ),
+                })?,
+            ),
             // The default rendering, written without an intermediate String.
-            Timestamp::Irig(_) if render.format == OutputTimeFormat::Doy => None,
-            _ => Some(msg.timestamp.format_with(render).map_err(|e| {
+            (None, Timestamp::Irig(_)) if render.format == OutputTimeFormat::Doy => None,
+            (None, _) => Some(msg.timestamp.format_with(render).map_err(|e| {
                 MieError::CalendarUnavailable {
                     detail: describe_calendar_error(e, msg.file_offset),
                 }
@@ -959,6 +1014,76 @@ pub struct WriteOptions {
     /// day-of-year form, so a caller that does not set it gets exactly the
     /// vendor-compatible output every version before v3.0.0 produced.
     pub time_render: TimeRender,
+    /// L2-WRT-030: the real time of the recording's first record, which lets a
+    /// calendar rendering (`iso` / `dom`) place a freerun IRIG recording, or a
+    /// Standard one with [`Self::standard_tick_rate_hz`], on the calendar. No
+    /// effect on `doy`.
+    pub time_anchor: Option<crate::timebase::TimeAnchor>,
+    /// L2-DEC-017: the Standard counter's rate in Hz, which an anchored
+    /// Standard recording's calendar rendering needs.
+    pub standard_tick_rate_hz: Option<f64>,
+}
+
+impl WriteOptions {
+    /// The settings the `TIME_STAMP` instant is computed from.
+    fn time_settings(&self) -> crate::timebase::TimeSettings {
+        crate::timebase::TimeSettings {
+            year: self.time_render.year,
+            utc_offset_minutes: self.time_render.utc_offset_minutes,
+            anchor: self.time_anchor.clone(),
+            standard_tick_rate_hz: self.standard_tick_rate_hz,
+        }
+    }
+}
+
+/// A record's `TIME_STAMP` instant for a calendar rendering (L2-WRT-030),
+/// from `clock`. A recording whose clock cannot be placed on the calendar --
+/// freerun IRIG or Standard without an anchor -- is refused as L2-WRT-026
+/// refuses it; a day the year does not have likewise.
+fn csv_instant(clock: &mut crate::timebase::Clock<'_>, msg: &MieMessage) -> MieResult<i64> {
+    use crate::timebase::{TimeBaseError, TimeStampKind};
+    let calendar = |e: CalendarError| MieError::CalendarUnavailable {
+        detail: describe_calendar_error(e, msg.file_offset),
+    };
+    let value = clock.value(&msg.timestamp).map_err(|e| match e {
+        TimeBaseError::Calendar(c) => calendar(c),
+        other => MieError::TimeStampUnavailable {
+            detail: other.describe(msg.file_offset),
+        },
+    })?;
+    match clock.kind() {
+        Some(TimeStampKind::TimestampUtc | TimeStampKind::TimestampAnchored) => Ok(value),
+        Some(TimeStampKind::FreerunUs) => Err(calendar(CalendarError::FreerunNotAnchored)),
+        Some(TimeStampKind::StandardTicks) => Err(calendar(CalendarError::NotCalendarLocked)),
+        Some(TimeStampKind::IrigUsOfYear) | None => Err(calendar(CalendarError::MissingYear)),
+    }
+}
+
+/// [`render_all`] with `opts`' rendering: for a calendar rendering, each
+/// record's instant comes from a clock resolved at the recording's `start`
+/// (L2-WRT-030), and its WARNs follow the stream.
+fn render_with<I, F>(
+    messages: I,
+    opts: &WriteOptions,
+    start: Option<&std::cell::Cell<Option<crate::models::Timestamp>>>,
+    split: bool,
+    threads: usize,
+    sink: F,
+) -> MieResult<()>
+where
+    I: IntoIterator<Item = MieResult<MieMessage>>,
+    F: FnMut(&Block) -> MieResult<()>,
+{
+    let settings = opts.time_settings();
+    let mut clock = crate::timebase::Clock::new(&settings, start);
+    let instant = opts
+        .time_render
+        .format
+        .needs_calendar()
+        .then_some(|m: &MieMessage| csv_instant(&mut clock, m));
+    let result = render_all(messages, opts.time_render, instant, split, threads, sink);
+    clock.report();
+    result
 }
 
 /// Outcome of a successful CSV write. `partial` is `Some(_)` when
@@ -1060,17 +1185,20 @@ pub fn write_csv<I>(
 where
     I: IntoIterator<Item = MieResult<MieMessage>>,
 {
-    write_csv_threaded(messages, output, opts, default_threads())
+    write_csv_threaded(messages, output, opts, default_threads(), None)
 }
 
 /// [`write_csv`] with an explicit rendering-thread count, which the CLI takes
 /// from `--threads` / `output.threads`. Crate-internal so the public signature
-/// and [`WriteOptions`]'s field set stay unchanged.
+/// and [`WriteOptions`]'s field set stay unchanged. `start` is the
+/// recording's first timestamp, which the CLI notes before any filter sees it
+/// (L2-WRT-030).
 pub(crate) fn write_csv_threaded<I>(
     messages: I,
     output: Option<&Path>,
     opts: WriteOptions,
     threads: usize,
+    start: Option<&std::cell::Cell<Option<crate::models::Timestamp>>>,
 ) -> MieResult<WriteOutcome>
 where
     I: IntoIterator<Item = MieResult<MieMessage>>,
@@ -1083,7 +1211,7 @@ where
             let (count, partial_info) = {
                 let mut writer = CsvWriter::new(&mut atomic, path.display().to_string())?
                     .with_time_render(opts.time_render);
-                let streamed = render_all(messages, opts.time_render, false, threads, |block| {
+                let streamed = render_with(messages, &opts, start, false, threads, |block| {
                     writer.write_rendered(&block.main, block.main_rows)
                 });
                 let partial_info = partial_or_fail(streamed, opts.allow_partial)?;
@@ -1097,7 +1225,7 @@ where
             let buf = BufWriter::with_capacity(OUTPUT_BUFFER, stdout.lock());
             let mut writer =
                 CsvWriter::new(buf, "stdout".to_string())?.with_time_render(opts.time_render);
-            render_all(messages, opts.time_render, false, threads, |block| {
+            render_with(messages, &opts, start, false, threads, |block| {
                 writer.write_rendered(&block.main, block.main_rows)
             })?;
             let n = writer.finish()?;
@@ -1130,7 +1258,7 @@ pub fn write_csv_split<I>(messages: I, output: &Path, opts: WriteOptions) -> Mie
 where
     I: IntoIterator<Item = MieResult<MieMessage>>,
 {
-    write_csv_split_threaded(messages, output, opts, default_threads())
+    write_csv_split_threaded(messages, output, opts, default_threads(), None)
 }
 
 /// [`write_csv_split`] with an explicit rendering-thread count; see
@@ -1140,6 +1268,7 @@ pub(crate) fn write_csv_split_threaded<I>(
     output: &Path,
     opts: WriteOptions,
     threads: usize,
+    start: Option<&std::cell::Cell<Option<crate::models::Timestamp>>>,
 ) -> MieResult<WriteOutcome>
 where
     I: IntoIterator<Item = MieResult<MieMessage>>,
@@ -1165,7 +1294,7 @@ where
         // file, which `finish_into_inner` hands back for the commit.
         let mut error_writer: Option<CsvWriter<AtomicCsvFile>> = None;
 
-        let streamed = render_all(messages, opts.time_render, true, threads, |block| {
+        let streamed = render_with(messages, &opts, start, true, threads, |block| {
             main.write_rendered(&block.main, block.main_rows)?;
             if block.error_rows > 0 {
                 let writer = match &mut error_writer {
@@ -1733,6 +1862,68 @@ mod tests {
         }
     }
 
+    /// An anchored calendar rendering is the same bytes at every thread count:
+    /// each record's instant -- a Standard counter that wraps several times
+    /// across several rendering batches -- is computed in record order on the
+    /// calling thread, and the workers only write it down.
+    /// Requirements: L2-WRT-027, L2-WRT-030
+    #[test]
+    fn anchored_rendering_is_identical_at_every_thread_count() {
+        // 2^32 ticks every ~4295 records: two wraps, across five batches.
+        let msgs: Vec<MieMessage> = (0..10_000u32)
+            .map(|i| {
+                let mut m = if i % 9 == 4 {
+                    error_msg()
+                } else {
+                    sample_msg()
+                };
+                let raw_value = i.wrapping_mul(1_000_003);
+                m.timestamp = Timestamp::Standard(StandardTimestamp {
+                    raw_value,
+                    upper_word: u16::try_from(raw_value >> 16).unwrap(),
+                    lower_word: u16::try_from(raw_value & 0xFFFF).unwrap(),
+                });
+                m
+            })
+            .collect();
+        let anchor = crate::timebase::TimeAnchor::parse("2026-07-11T15:00:00+02:00").unwrap();
+        let render = TimeRender {
+            format: OutputTimeFormat::Iso,
+            year: None,
+            utc_offset_minutes: 0,
+        };
+        let write = |threads| {
+            let mut got = Vec::new();
+            let mut w = CsvWriter::new(&mut got, "memory")
+                .unwrap()
+                .with_time_render(render)
+                .with_time_anchor(Some(anchor.clone()), Some(1_000_000.0));
+            w.write_messages(msgs.iter().cloned().map(Ok), threads)
+                .unwrap();
+            assert_eq!(w.finish().unwrap(), 10_000, "threads={threads}");
+            got
+        };
+        let serial = write(0);
+        let text = String::from_utf8(serial.clone()).unwrap();
+        let cell = |row: usize| {
+            text.lines()
+                .nth(row + 1)
+                .unwrap()
+                .split(',')
+                .next()
+                .unwrap()
+        };
+        assert_eq!(cell(0), "2026-07-11T13:00:00.000000Z");
+        // 9999 * 1_000_003 ticks of 1 us = 2h 46m 39.029997s: the two wraps counted.
+        assert_eq!(cell(9_999), "2026-07-11T15:46:39.029997Z");
+        for threads in [1, 3, 8] {
+            assert!(
+                write(threads) == serial,
+                "threads={threads}: output differs"
+            );
+        }
+    }
+
     /// Requirements: L2-WRT-001
     #[test]
     fn header_present() {
@@ -2195,6 +2386,8 @@ mod tests {
             no_clobber: false,
             allow_partial: false,
             time_render: TimeRender::doy(),
+            time_anchor: None,
+            standard_tick_rate_hz: None,
         };
         // Empty iterator — should never reach the write because
         // preflight_output fails first.
@@ -2219,6 +2412,8 @@ mod tests {
             no_clobber: true,
             allow_partial: false,
             time_render: TimeRender::doy(),
+            time_anchor: None,
+            standard_tick_rate_hz: None,
         };
         let result = write_csv(std::iter::empty(), Some(&p), opts);
         match result {
@@ -2263,6 +2458,8 @@ mod tests {
             no_clobber: false,
             allow_partial: false,
             time_render: TimeRender::doy(),
+            time_anchor: None,
+            standard_tick_rate_hz: None,
         };
         let result = write_csv_split(std::iter::empty(), &dest, opts);
         match result {
@@ -2303,6 +2500,8 @@ mod tests {
                     no_clobber: false,
                     allow_partial,
                     time_render: TimeRender::doy(),
+                    time_anchor: None,
+                    standard_tick_rate_hz: None,
                 },
             )
         };
@@ -2350,6 +2549,8 @@ mod tests {
             no_clobber: false,
             allow_partial,
             time_render: TimeRender::doy(),
+            time_anchor: None,
+            standard_tick_rate_hz: None,
         };
 
         // Confirm the isolation rather than trusting it: the other three
@@ -2439,6 +2640,8 @@ mod tests {
             no_clobber: false,
             allow_partial: false,
             time_render: TimeRender::doy(),
+            time_anchor: None,
+            standard_tick_rate_hz: None,
         };
         let result = write_csv_split(std::iter::empty(), &p, opts);
         match result {
@@ -2461,6 +2664,8 @@ mod tests {
             no_clobber: true,
             allow_partial: false,
             time_render: TimeRender::doy(),
+            time_anchor: None,
+            standard_tick_rate_hz: None,
         };
         let result = write_csv_split(std::iter::empty(), &dest, opts);
         match result {
@@ -2486,6 +2691,8 @@ mod tests {
             no_clobber: true,
             allow_partial,
             time_render: TimeRender::doy(),
+            time_anchor: None,
+            standard_tick_rate_hz: None,
         };
 
         // Single file: a stale `<dest>.partial`.
@@ -2615,6 +2822,8 @@ mod tests {
             no_clobber: false,
             allow_partial: true,
             time_render: TimeRender::doy(),
+            time_anchor: None,
+            standard_tick_rate_hz: None,
         };
         let result = write_csv_split(messages, &dest, opts);
 
@@ -2660,6 +2869,8 @@ mod tests {
             no_clobber: false,
             allow_partial: true,
             time_render: TimeRender::doy(),
+            time_anchor: None,
+            standard_tick_rate_hz: None,
         };
         let result = write_csv_split(messages, &dest, opts);
 
@@ -2698,6 +2909,8 @@ mod tests {
             no_clobber: true,
             allow_partial: false,
             time_render: TimeRender::doy(),
+            time_anchor: None,
+            standard_tick_rate_hz: None,
         };
         match write_csv(messages, Some(&dest), opts) {
             Err(MieError::ClobberRefused { path }) => assert_eq!(path, dest),
@@ -2755,6 +2968,8 @@ mod tests {
             no_clobber: false,
             allow_partial: true,
             time_render: TimeRender::doy(),
+            time_anchor: None,
+            standard_tick_rate_hz: None,
         };
         let messages: Vec<MieResult<MieMessage>> = vec![
             Ok(sample_msg()),
@@ -2807,6 +3022,8 @@ mod tests {
             no_clobber: false,
             allow_partial: true,
             time_render: TimeRender::doy(),
+            time_anchor: None,
+            standard_tick_rate_hz: None,
         };
         let outcome = write_csv(messages, Some(&dest), opts).unwrap();
         let partial = outcome.partial.expect("partial commit info");
@@ -2837,6 +3054,8 @@ mod tests {
             no_clobber: false,
             allow_partial: false,
             time_render: TimeRender::doy(),
+            time_anchor: None,
+            standard_tick_rate_hz: None,
         };
         let err = write_csv(messages, Some(&dest), opts).unwrap_err();
         match err {

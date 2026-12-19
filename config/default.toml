@@ -353,15 +353,17 @@ no_clobber = false
 #         vendor CSV (see docs/VENDOR-CSV-DIFFS.md).
 #   iso — YYYY-MM-DDTHH:MM:SS.uuuuuu plus a zone designator,
 #         e.g. 2026-07-11T15:54:50.456225Z
-#         Requires `year` below. Zone comes from `utc_offset` (default UTC).
+#         Requires `year` below (or `time_anchor`). Zone comes from
+#         `utc_offset` (default UTC).
 #   dom — DD:HH:MM:SS.uuuuuu, e.g. 11:15:54:50.456225
-#         Day of month. Requires `year`. NOTE the month is not in the cell:
+#         Day of month. Requires `year` (or `time_anchor`). NOTE the month is not in the cell:
 #         the value identifies a day within a month you must know from the
 #         recording campaign, not a date on its own.
 #
 # Standard-format (free-running counter) recordings render as raw hex under
-# `doy` and are REFUSED under `iso`/`dom` — a counter has no calendar date.
-# The same applies to freerun IRIG recordings.
+# `doy` and are REFUSED under `iso`/`dom` — a counter has no calendar date —
+# unless `time_anchor` and [decode] standard_tick_rate_hz place it in time.
+# The same applies to freerun IRIG recordings, which need `time_anchor`.
 #
 # No effect on Parquet output, whose TIME_STAMP is a number (L2-WRT-030):
 # `year`, `utc_offset` and `time_anchor` decide what that number means.
@@ -406,13 +408,15 @@ output_time_format = "doy"
 #
 # IRIG-B carries no timezone. This key states what the recording could not,
 # so set it to whatever your site's IRIG source is disciplined to. It is
-# applied as a designator only — the time fields are never shifted.
+# applied as a designator only — the time fields are never shifted — for a
+# calendar-locked recording. An anchored `iso`/`dom` time (see `time_anchor`)
+# is an instant, and is shown at this offset: here the offset converts it.
 #
 #   "Z"       — UTC. The default, and correct for most IRIG installations.
 #   "+HH:MM"  — east of UTC, e.g. "+05:30"
 #   "-HH:MM"  — west of UTC, e.g. "-05:00"
 #
-# An offset of +00:00 renders as "Z". Ignored by `doy` and `dom`.
+# An offset of +00:00 renders as "Z". Ignored by `doy`.
 #
 # Parquet output (L2-WRT-030): with `year`, the recording clock's offset from
 # UTC; the stored TIME_STAMP is always UTC, so here the offset shifts it.
@@ -424,13 +428,17 @@ output_time_format = "doy"
 utc_offset = "+00:00"
 
 # ──────────────────────────────────────────────────────────────────────────
-# Real time of the recording's first record, for Parquet output (L2-WRT-030).
+# Real time of the recording's first record (L2-WRT-030).
 #
 # A freerun IRIG clock counts from wherever it started, and a Standard counter
 # has no epoch. The anchor says when the first record (before any filter)
-# happened; every record's Parquet TIME_STAMP is then the anchor plus its
-# distance from the first on the card's clock. A Standard recording also needs
-# [decode] standard_tick_rate_hz. No effect on CSV output.
+# happened; every record's time is then the anchor plus its distance from the
+# first on the card's clock. A Standard recording also needs
+# [decode] standard_tick_rate_hz; each backward step of its counter counts as
+# one 32-bit wrap, with a WARN.
+#
+# CSV: `iso` and `dom` show each record's instant at `utc_offset`; `doy`
+# ignores the anchor, with a WARN. Parquet: TIME_STAMP is a UTC timestamp.
 #
 #   "2026-07-11T15:00:00Z"            UTC
 #   "2026-07-11T10:00:00.25-05:00"    the same instant plus 0.25 s, written at -05:00

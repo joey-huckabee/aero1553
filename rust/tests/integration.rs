@@ -1621,6 +1621,8 @@ fn merge_allow_partial_writes_partial_on_file_failure() {
         no_clobber: false,
         allow_partial: true,
         time_render: TimeRender::doy(),
+        time_anchor: None,
+        standard_tick_rate_hz: None,
     };
     let outcome = write_csv(merged, Some(out.path()), opts).unwrap();
     assert!(
@@ -1668,6 +1670,8 @@ fn merge_allow_partial_writes_partial_on_priming_failure() {
         no_clobber: false,
         allow_partial: true,
         time_render: TimeRender::doy(),
+        time_anchor: None,
+        standard_tick_rate_hz: None,
     };
     let outcome = write_csv(merged, Some(out.path()), opts).unwrap();
     assert!(
@@ -1853,6 +1857,8 @@ fn merge_allow_partial_bad_input_then_good() {
         no_clobber: false,
         allow_partial: true,
         time_render: TimeRender::doy(),
+        time_anchor: None,
+        standard_tick_rate_hz: None,
     };
     let outcome = write_csv(merged, Some(out.path()), opts).unwrap();
     assert!(
