@@ -196,12 +196,22 @@ class WriteOptions:
             Defaults to the day-of-year form, so a caller that does not set it
             gets exactly the vendor-compatible output every version before
             v3.0.0 produced.
+        time_anchor: L2-WRT-030. The UTC instant of a freerun or Standard
+            recording's first record, as ``YYYY-MM-DDTHH:MM:SS[.ffffff]``
+            followed by ``Z`` or ``+HH:MM`` / ``-HH:MM``. With it the
+            ``iso`` and ``dom`` renderings place such a recording's records
+            in time; the ``doy`` rendering ignores it. A malformed anchor
+            raises ``ValueError``.
+        standard_tick_rate_hz: The Standard time-tag tick rate, needed with
+            ``time_anchor`` on a Standard recording.
     """
 
     input_path: Path | None = None
     no_clobber: bool = False
     allow_partial: bool = False
     time_render: TimeRender = DOY_RENDER
+    time_anchor: str | None = None
+    standard_tick_rate_hz: float | None = None
 
 
 @dataclass(frozen=True)
@@ -389,6 +399,8 @@ class _OptionArgs(_RenderArgs):
     input_path: Path | None
     no_clobber: bool
     allow_partial: bool
+    time_anchor: str | None
+    standard_tick_rate_hz: float | None
 
 
 def _render_kwargs(render: TimeRender) -> _RenderArgs:
@@ -404,6 +416,8 @@ def _option_kwargs(opts: WriteOptions) -> _OptionArgs:
         "input_path": opts.input_path,
         "no_clobber": opts.no_clobber,
         "allow_partial": opts.allow_partial,
+        "time_anchor": opts.time_anchor,
+        "standard_tick_rate_hz": opts.standard_tick_rate_hz,
         **_render_kwargs(opts.time_render),
     }
 

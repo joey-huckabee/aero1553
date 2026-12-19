@@ -197,7 +197,11 @@ disk to CSV:
    kinds (a UTC timestamp, an anchored timestamp, or the recording's own count), settled
    from the recording's first record, which the CLI notes *before* the filters
    (`execute_decode_or_merge`'s `note_start`) so a filter cannot move an anchor. The kind,
-   year, offset and anchor go in every file's footer metadata, each key always present.
+   year, offset and anchor go in every file's footer metadata, each key always present. The
+   CSV's anchored `iso` / `dom` text uses the same anchor through `timebase::Clock`: each
+   record's instant is computed in `parallel.rs`'s `fill`, on the calling thread (a Standard
+   counter's wrap count is sequential state), and carried in the batch beside the record,
+   so the workers stay stateless.
 9. **`config.rs`**: hand-rolled TOML loader for our flat schema: sections and `key = value` with
    strings, booleans, single-line arrays, and numbers in TOML 1.0's grammar (separators and
    `0x` / `0o` / `0b` since 5.9.0, L2-CFG-014). Produces `DecoderConfig`. Precedence: **CLI

@@ -39,6 +39,24 @@ shared behavior) holds at any compatible version pair. See
   and `aero1553.standard_tick_rate_hz`, every key always present and empty when unset.
   `docs/USER-GUIDE.md`, "What TIME_STAMP holds in a Parquet file", documents each kind,
   how to choose one, how to load files into a data lake, and the edge cases.
+- **The CSV's `iso` and `dom` renderings take an anchor** (`L2-WRT-025`, `L2-WRT-026`,
+  `L2-WRT-030` clause 7). A freerun IRIG recording with `--time-anchor`, or a Standard one
+  with `--time-anchor` and `--standard-tick-rate-hz`, is no longer refused: each record is
+  the anchor plus its distance from the first record, shown at `--utc-offset` (`Z` without
+  one) -- an anchored time is an instant, so the offset converts it rather than labelling
+  it. A Standard counter's backward step counts as one 32-bit wrap, with a WARN, exactly as
+  in a Parquet file, so the CSV and the Parquet file place every record at the same instant.
+  Under `doy` an anchor has no effect and the decode WARNs that it has none. A
+  calendar-locked recording's `iso` / `dom` text is unchanged, byte for byte.
+- **A recording that lost IRIG-B lock part-way renders under `iso` / `dom`**: records with
+  the freerun flag after a calendar-locked start are dated as their fields read, with one
+  WARN counting them, as the Parquet file already did.
+- **`MieTimeStampUnavailableError`'s message** now reads "Cannot place TIME_STAMP in time:
+  ..." and points to the User Guide's new "Anchoring a freerun or Standard recording", since
+  the CSV raises it too: for an anchor that cannot apply, and for an anchored record outside
+  the years 1 to 9999 at `--utc-offset`.
+- **Python**: `WriteOptions` has `time_anchor` and `standard_tick_rate_hz`, for `write_csv`
+  (to a path or a text stream) and `write_csv_split`.
 - **Rust API**: `ParquetSettings` has a `time: TimeSettings` field and is no longer `Copy`
   or `Eq`; `MieError` has a `TimeStampUnavailable` variant. Both break code that builds
   `ParquetSettings` with a struct literal or matches `MieError` exhaustively.
@@ -56,7 +74,7 @@ shared behavior) holds at any compatible version pair. See
 - **`MieTimeStampUnavailableError` / `MieError::TimeStampUnavailable`** (exit `2`): a
   Parquet `TIME_STAMP` the settings cannot type. Covers an anchor that cannot apply, a day
   that does not exist in `--year`, and an anchored value out of range.
-- **WARNs** for Parquet `TIME_STAMP` values the kind does not promise: freerun records in a
+- **WARNs** for Parquet `TIME_STAMP` values (and anchored CSV ones) the kind does not promise: freerun records in a
   recording that began calendar-locked, and each wrap of an anchored Standard counter,
   counted once per decode.
 

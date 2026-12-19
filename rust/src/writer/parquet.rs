@@ -871,8 +871,14 @@ mod tests {
             assert_eq!(names.join(","), super::super::CSV_HEADER.trim_end());
             for (r, m) in chunk.iter().enumerate() {
                 let mut csv = Vec::new();
-                super::super::render_message(&mut csv, m, crate::models::TimeRender::doy(), None)
-                    .unwrap();
+                super::super::render_message(
+                    &mut csv,
+                    m,
+                    crate::models::TimeRender::doy(),
+                    None,
+                    None,
+                )
+                .unwrap();
                 let csv = String::from_utf8(csv).unwrap();
                 let mut want: Vec<String> = csv.trim_end().split(',').map(str::to_string).collect();
                 // TIME_STAMP is the value pushed; [`Clock`]'s tests check what it holds.

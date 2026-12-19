@@ -231,6 +231,8 @@ def write_csv(
     time_format: int,
     year: int | None,
     utc_offset_minutes: int,
+    time_anchor: str | None = None,
+    standard_tick_rate_hz: float | None = None,
 ) -> _Outcome: ...
 def write_csv_split(
     messages: Iterable[MieMessage],
@@ -242,6 +244,8 @@ def write_csv_split(
     time_format: int,
     year: int | None,
     utc_offset_minutes: int,
+    time_anchor: str | None = None,
+    standard_tick_rate_hz: float | None = None,
 ) -> _Outcome: ...
 def csv_header() -> list[str]: ...
 def message_to_row(

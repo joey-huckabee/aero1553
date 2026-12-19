@@ -15,6 +15,7 @@ use std::sync::PoisonError;
 use aero1553::error::MieError;
 use aero1553::log::{self, Level};
 use aero1553::models::{MieMessage, TimeRender};
+use aero1553::timebase::TimeAnchor;
 use aero1553::writer::{self as core, CSV_HEADER, CsvWriter, WriteOptions, WriteOutcome};
 use pyo3::exceptions::PyOSError;
 use pyo3::prelude::*;
@@ -231,7 +232,7 @@ impl Write for PyTextSink {
 )]
 #[pyo3(signature = (
     messages, output, *, destination, input_path, no_clobber, allow_partial,
-    time_format, year, utc_offset_minutes,
+    time_format, year, utc_offset_minutes, time_anchor=None, standard_tick_rate_hz=None,
 ))]
 pub fn write_csv(
     py: Python<'_>,
@@ -244,9 +245,12 @@ pub fn write_csv(
     time_format: u8,
     year: Option<i64>,
     utc_offset_minutes: i64,
+    time_anchor: Option<&str>,
+    standard_tick_rate_hz: Option<f64>,
 ) -> PyResult<Outcome> {
     logbridge::sync_level(py)?;
     let render = render_from(time_format, year, utc_offset_minutes)?;
+    let time_anchor = anchor_from(time_anchor)?;
     let (source, slot) = stream::source(messages)?;
     let source = stream::interruptible(source, slot.clone());
     if let Ok(path) = output.extract::<PathBuf>() {
@@ -255,6 +259,8 @@ pub fn write_csv(
             no_clobber,
             allow_partial,
             time_render: render,
+            time_anchor,
+            standard_tick_rate_hz,
         };
         let result = py.detach(|| core::write_csv(source, Some(&path), opts));
         return result
@@ -266,7 +272,16 @@ pub fn write_csv(
     // fails the call after the rows before it are handed over, exactly as the
     // CLI's stdout output exits 3 with those rows printed (L3-PY-022).
     let sink = output.clone().unbind();
-    let counted = py.detach(|| to_stream(source, sink, &slot, &destination, render));
+    let counted = py.detach(|| {
+        to_stream(
+            source,
+            sink,
+            &slot,
+            &destination,
+            render,
+            (time_anchor, standard_tick_rate_hz),
+        )
+    });
     match counted {
         Ok(rows) => {
             log::emit(
@@ -288,9 +303,12 @@ fn to_stream(
     slot: &ErrorSlot,
     destination: &str,
     render: TimeRender,
+    (anchor, tick_rate): (Option<TimeAnchor>, Option<f64>),
 ) -> Result<u64, MieError> {
     let sink = PyTextSink::new(sink_stream, slot.clone(), false);
-    let mut writer = CsvWriter::new(sink, destination)?.with_time_render(render);
+    let mut writer = CsvWriter::new(sink, destination)?
+        .with_time_render(render)
+        .with_time_anchor(anchor, tick_rate);
     // The same threaded renderer a path destination gets (L2-WRT-027): rows are
     // rendered on worker threads and written here, in order, so the stream sees
     // exactly what a row-at-a-time loop gave it -- and only this thread ever
@@ -332,7 +350,7 @@ fn to_stream(
 )]
 #[pyo3(signature = (
     messages, output, *, input_path, no_clobber, allow_partial,
-    time_format, year, utc_offset_minutes,
+    time_format, year, utc_offset_minutes, time_anchor=None, standard_tick_rate_hz=None,
 ))]
 pub fn write_csv_split(
     py: Python<'_>,
@@ -344,6 +362,8 @@ pub fn write_csv_split(
     time_format: u8,
     year: Option<i64>,
     utc_offset_minutes: i64,
+    time_anchor: Option<&str>,
+    standard_tick_rate_hz: Option<f64>,
 ) -> PyResult<Outcome> {
     logbridge::sync_level(py)?;
     let opts = WriteOptions {
@@ -351,12 +371,24 @@ pub fn write_csv_split(
         no_clobber,
         allow_partial,
         time_render: render_from(time_format, year, utc_offset_minutes)?,
+        time_anchor: anchor_from(time_anchor)?,
+        standard_tick_rate_hz,
     };
     let (source, slot) = stream::source(messages)?;
     let source = stream::interruptible(source, slot.clone());
     py.detach(|| core::write_csv_split(source, &output, opts))
         .map(outcome)
         .map_err(|err| stream::raise(py, &slot, err))
+}
+
+/// A time anchor's text, parsed (L2-WRT-030); `ValueError` when malformed.
+fn anchor_from(text: Option<&str>) -> PyResult<Option<TimeAnchor>> {
+    text.map(|t| {
+        TimeAnchor::parse(t).map_err(|e| {
+            pyo3::exceptions::PyValueError::new_err(format!("invalid time_anchor: {e}"))
+        })
+    })
+    .transpose()
 }
 
 /// The CSV header's column names, in order.

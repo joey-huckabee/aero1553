@@ -58,12 +58,40 @@ pub(crate) struct Block {
     pub(crate) error_rows: u64,
 }
 
+/// A batch of records, with each one's `TIME_STAMP` instant when the rendering
+/// needs one (`iso` / `dom`, L2-WRT-030): computed on the calling thread, where
+/// a Standard counter's wraps are counted in order, so a worker only formats.
+/// `times` is empty when no instant is needed.
+#[derive(Default)]
+struct Records {
+    msgs: Vec<MieMessage>,
+    times: Vec<i64>,
+}
+
+impl Records {
+    fn with_capacity(n: usize) -> Self {
+        Self {
+            msgs: Vec::with_capacity(n),
+            times: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.msgs.clear();
+        self.times.clear();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.msgs.is_empty()
+    }
+}
+
 /// What a worker sends back: the block, the error that stopped it early (if
 /// any), and the emptied batch for the caller to refill.
 struct Rendered {
     block: Block,
     failure: Option<MieError>,
-    batch: Vec<MieMessage>,
+    batch: Records,
 }
 
 /// How filling a batch ended.
@@ -87,13 +115,25 @@ pub fn default_threads() -> usize {
         .min(DEFAULT_THREADS_CAP)
 }
 
-fn fill<I>(iter: &mut I, batch: &mut Vec<MieMessage>) -> Fill
+/// Fill `batch` from `iter`, with each record's instant from `instant` when
+/// given. An instant that cannot be computed ends the stream as an iterator
+/// error does, after the records before it.
+fn fill<I, T>(iter: &mut I, batch: &mut Records, instant: &mut Option<T>) -> Fill
 where
     I: Iterator<Item = MieResult<MieMessage>>,
+    T: FnMut(&MieMessage) -> MieResult<i64>,
 {
-    while batch.len() < BATCH {
+    while batch.msgs.len() < BATCH {
         match iter.next() {
-            Some(Ok(msg)) => batch.push(msg),
+            Some(Ok(msg)) => {
+                if let Some(instant) = instant {
+                    match instant(&msg) {
+                        Ok(t) => batch.times.push(t),
+                        Err(e) => return Fill::Err(e),
+                    }
+                }
+                batch.msgs.push(msg);
+            }
             Some(Err(e)) => return Fill::Err(e),
             None => return Fill::End,
         }
@@ -105,25 +145,22 @@ where
 /// (a calendar rendering the configured year cannot resolve), returning the
 /// rows before it together with that error -- exactly what a serial writer
 /// would have written before failing.
-fn render_batch(
-    batch: &[MieMessage],
-    render: TimeRender,
-    split: bool,
-) -> (Block, Option<MieError>) {
+fn render_batch(batch: &Records, render: TimeRender, split: bool) -> (Block, Option<MieError>) {
     let mut block = Block {
-        main: Vec::with_capacity(batch.len() * ROW_BYTES),
+        main: Vec::with_capacity(batch.msgs.len() * ROW_BYTES),
         main_rows: 0,
         errors: Vec::new(),
         error_rows: 0,
     };
     let mut mux = MuxCells::new();
-    for msg in batch {
+    for (i, msg) in batch.msgs.iter().enumerate() {
         let (buf, rows) = if split && !msg.error_label().is_empty() {
             (&mut block.errors, &mut block.error_rows)
         } else {
             (&mut block.main, &mut block.main_rows)
         };
-        if let Err(e) = render_message(buf, msg, render, Some(&mut mux)) {
+        let instant = batch.times.get(i).copied();
+        if let Err(e) = render_message(buf, msg, render, instant, Some(&mut mux)) {
             return (block, Some(e));
         }
         *rows += 1;
@@ -140,9 +177,13 @@ fn render_batch(
 ///
 /// `workers` rendering threads are started (`0` renders on the calling
 /// thread); a count above [`THREADS_MAX`] is clamped to it.
-pub(crate) fn render_all<I, F>(
+///
+/// `instant`, when given, is each record's `TIME_STAMP` instant for a
+/// calendar rendering (L2-WRT-030), called on this thread in record order.
+pub(crate) fn render_all<I, F, T>(
     messages: I,
     render: TimeRender,
+    mut instant: Option<T>,
     split: bool,
     workers: usize,
     mut sink: F,
@@ -150,20 +191,29 @@ pub(crate) fn render_all<I, F>(
 where
     I: IntoIterator<Item = MieResult<MieMessage>>,
     F: FnMut(&Block) -> MieResult<()>,
+    T: FnMut(&MieMessage) -> MieResult<i64>,
 {
     let mut iter = messages.into_iter();
-    let mut batch = Vec::with_capacity(BATCH);
-    let state = fill(&mut iter, &mut batch);
+    let mut batch = Records::with_capacity(BATCH);
+    let state = fill(&mut iter, &mut batch, &mut instant);
     let workers = workers.min(THREADS_MAX);
     if workers == 0 || !matches!(state, Fill::Full) {
-        return render_serial(&mut iter, batch, state, render, split, &mut sink);
+        return render_serial(
+            &mut iter,
+            batch,
+            state,
+            &mut instant,
+            render,
+            split,
+            &mut sink,
+        );
     }
 
     thread::scope(|scope| {
         let mut jobs = Vec::with_capacity(workers);
         let mut results = Vec::with_capacity(workers);
         for _ in 0..workers {
-            let (job_tx, job_rx) = mpsc::channel::<Vec<MieMessage>>();
+            let (job_tx, job_rx) = mpsc::channel::<Records>();
             let (result_tx, result_rx) = mpsc::channel::<Rendered>();
             scope.spawn(move || {
                 for batch in job_rx {
@@ -190,10 +240,10 @@ where
         }
 
         let in_flight = workers * DEPTH;
-        let mut spare: Vec<Vec<MieMessage>> = Vec::new();
+        let mut spare: Vec<Records> = Vec::new();
         let (mut sent, mut done) = (0usize, 0usize);
         // Collect batch `done` from its worker and pass it on.
-        let mut collect = |done: usize, spare: &mut Vec<Vec<MieMessage>>| -> MieResult<()> {
+        let mut collect = |done: usize, spare: &mut Vec<Records>| -> MieResult<()> {
             let rendered = results[done % workers].recv().map_err(|_| worker_lost())?;
             sink(&rendered.block)?;
             if let Some(e) = rendered.failure {
@@ -212,14 +262,14 @@ where
                     collect(done, &mut spare)?;
                     done += 1;
                 }
-                let next = spare.pop().unwrap_or_else(|| Vec::with_capacity(BATCH));
+                let next = spare.pop().unwrap_or_else(|| Records::with_capacity(BATCH));
                 jobs[sent % workers]
                     .send(mem::replace(&mut batch, next))
                     .map_err(|_| worker_lost())?;
                 sent += 1;
             }
             match state {
-                Fill::Full => state = fill(&mut iter, &mut batch),
+                Fill::Full => state = fill(&mut iter, &mut batch, &mut instant),
                 Fill::End => break None,
                 Fill::Err(e) => break Some(e),
             }
@@ -233,10 +283,11 @@ where
 }
 
 /// The single-threaded path: the same batches, rendered on the calling thread.
-fn render_serial<I, F>(
+fn render_serial<I, F, T>(
     iter: &mut I,
-    mut batch: Vec<MieMessage>,
+    mut batch: Records,
     mut state: Fill,
+    instant: &mut Option<T>,
     render: TimeRender,
     split: bool,
     sink: &mut F,
@@ -244,6 +295,7 @@ fn render_serial<I, F>(
 where
     I: Iterator<Item = MieResult<MieMessage>>,
     F: FnMut(&Block) -> MieResult<()>,
+    T: FnMut(&MieMessage) -> MieResult<i64>,
 {
     loop {
         let (block, failure) = render_batch(&batch, render, split);
@@ -254,7 +306,7 @@ where
         match state {
             Fill::Full => {
                 batch.clear();
-                state = fill(iter, &mut batch);
+                state = fill(iter, &mut batch, instant);
             }
             Fill::End => return Ok(()),
             Fill::Err(e) => return Err(e),
@@ -282,6 +334,9 @@ mod tests {
 
     /// Record `i`: its day, data and error flag vary with `i`, so a row that
     /// lands out of order or in the wrong file changes the output.
+    /// No instants: a rendering that needs none.
+    const NO_INSTANT: Option<fn(&MieMessage) -> MieResult<i64>> = None;
+
     fn record(i: u32) -> MieMessage {
         let error = i % 7 == 3;
         MieMessage {
@@ -330,7 +385,7 @@ mod tests {
         I: IntoIterator<Item = MieResult<MieMessage>>,
     {
         let mut sunk = Sunk::default();
-        let outcome = render_all(messages, render, split, workers, |b| {
+        let outcome = render_all(messages, render, NO_INSTANT, split, workers, |b| {
             sunk.main.extend_from_slice(&b.main);
             sunk.main_rows += b.main_rows;
             sunk.errors.extend_from_slice(&b.errors);
@@ -397,7 +452,7 @@ mod tests {
         let mut expected = Vec::new();
         for m in messages() {
             let m = m.unwrap_or_else(|_| record(0));
-            render_message(&mut expected, &m, TimeRender::doy(), None).unwrap_or(());
+            render_message(&mut expected, &m, TimeRender::doy(), None, None).unwrap_or(());
         }
         let text = String::from_utf8_lossy(&expected);
         assert!(text.contains(",797E,\"a,b\",,"));
