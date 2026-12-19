@@ -16,7 +16,8 @@ Exception hierarchy::
     │   ├── MieIncompatibleMergeInputsError
     │   ├── MieHomogeneousPayloadError
     │   ├── MieTimestampFormatMismatchError
-    │   └── MieCalendarUnavailableError
+    │   ├── MieCalendarUnavailableError
+    │   └── MieTimeStampUnavailableError
     ├── MieRecordError
     │   ├── MieInvalidTypeWordError
     │   ├── MieUnknownTypeWordError
@@ -497,6 +498,29 @@ class MieCalendarUnavailableError(MieFileError):
             f"Cannot render a calendar timestamp: {detail}. IRIG-B carries no year "
             f"and no timezone, so a calendar rendering is refused rather than guessed "
             f"at. Use --output-time-format doy to write the day-of-year form instead."
+        )
+
+
+class MieTimeStampUnavailableError(MieFileError):
+    """Raised when a Parquet ``TIME_STAMP`` cannot be typed as asked (L2-WRT-030).
+
+    A time anchor was given for a calendar-locked recording, whose own clock is
+    real time, or for a Standard one without a tick rate; a record's day-of-year
+    does not exist in the configured year; or an anchored value left the range a
+    timestamp holds. Raised at the first record, or at the offending one, before
+    anything is committed.
+
+    Maps to exit class 2 in the CLI, as :class:`MieCalendarUnavailableError`.
+
+    Attributes:
+        detail: The specific reason, named for the operator.
+    """
+
+    def __init__(self, detail: str) -> None:
+        self.detail = detail
+        super().__init__(
+            f"Cannot write the Parquet TIME_STAMP: {detail}. See docs/USER-GUIDE.md, "
+            f'"What TIME_STAMP holds in a Parquet file".'
         )
 
 

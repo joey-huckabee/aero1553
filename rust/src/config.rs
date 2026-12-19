@@ -88,6 +88,10 @@ pub struct DecoderConfig {
     /// zone designator. Zero renders as `Z`. Set via `output.utc_offset` or
     /// `--utc-offset`.
     pub utc_offset_minutes: i16,
+    /// L2-WRT-030: the real time of the recording's first record, which makes a
+    /// freerun IRIG or Standard recording's Parquet `TIME_STAMP` a timestamp.
+    /// Set via `output.time_anchor` or `--time-anchor`.
+    pub time_anchor: Option<crate::timebase::TimeAnchor>,
     /// L1-EXIT-004: on unrecoverable mid-file sync loss, commit the rows
     /// decoded so far as `<destination>.partial` and exit 0, rather
     /// than unlinking and exiting 3. Set via `decode.allow_partial =
@@ -188,6 +192,7 @@ impl Default for DecoderConfig {
             output_time_format: OutputTimeFormat::Doy,
             year: None,
             utc_offset_minutes: 0,
+            time_anchor: None,
             allow_partial: false,
             detect_records: DEFAULT_DETECT_RECORDS,
             lookahead_records: DEFAULT_LOOKAHEAD_RECORDS,
@@ -225,6 +230,7 @@ pub struct ConfigOverrides {
     pub output_time_format: Option<OutputTimeFormat>,
     pub year: Option<u16>,
     pub utc_offset_minutes: Option<i16>,
+    pub time_anchor: Option<crate::timebase::TimeAnchor>,
     pub allow_partial: Option<bool>,
     pub detect_records: Option<usize>,
     pub lookahead_records: Option<usize>,
@@ -317,6 +323,9 @@ impl DecoderConfig {
         // `None` (L2-WRT-026 clause 1).
         if let Some(v) = ov.year {
             self.year = Some(v);
+        }
+        if let Some(v) = ov.time_anchor {
+            self.time_anchor = Some(v);
         }
         // `Option<usize>` too: an absent `--threads` keeps the configured count.
         if let Some(v) = ov.threads {
@@ -613,6 +622,12 @@ fn apply_output_section(toml: &TomlDoc, cfg: &mut DecoderConfig) -> Result<(), C
     if let Some(offset) = toml.get_string("output", "utc_offset")? {
         cfg.utc_offset_minutes = parse_utc_offset(offset)?;
     }
+    if let Some(anchor) = toml.get_string("output", "time_anchor")? {
+        cfg.time_anchor = Some(
+            crate::timebase::TimeAnchor::parse(anchor)
+                .map_err(|e| ConfigError(format!("Invalid output.time_anchor: {e}")))?,
+        );
+    }
     // L2-WRT-022: cap on one buffered equal-timestamp run. Range-checked here so
     // a bad value fails at load time rather than silently clamping later; the
     // message text matches Python's `_load_max_sort_group` (L3-WRT-003).
@@ -843,6 +858,7 @@ fn is_known_shared_key(section: &str, key: &str) -> bool {
             | ("output", "output_time_format")
             | ("output", "year")
             | ("output", "utc_offset")
+            | ("output", "time_anchor")
             | ("output", "max_sort_group")
             | ("output", "threads")
             | ("output", "parquet_compression")

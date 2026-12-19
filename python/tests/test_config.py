@@ -1338,6 +1338,37 @@ class TestParquetKeys:
         assert (new.parquet_compression, new.parquet_row_group_rows) == ("zstd", 10**7)
 
 
+class TestTimeAnchorKey:
+    """`[output] time_anchor` (L2-WRT-030): kept as written, validated at load time."""
+
+    @pytest.mark.requirement("L2-WRT-030")
+    def test_default_and_value(self, tmp_path: Path) -> None:
+        cfg_file = tmp_path / "c.toml"
+        cfg_file.write_text("[output]\nno_clobber = true\n")
+        assert load_config(cfg_file).time_anchor is None
+        assert DecoderConfig().time_anchor is None
+        cfg_file.write_text('[output]\ntime_anchor = "2026-07-11T15:00:00.25-05:30"\n')
+        assert load_config(cfg_file).time_anchor == "2026-07-11T15:00:00.25-05:30"
+
+    @pytest.mark.requirement("L2-WRT-030", "L2-CFG-010")
+    @pytest.mark.parametrize(
+        "bad",
+        ['"2026-07-11T15:00:00"', '"2026-02-29T00:00:00Z"', '"yesterday"', "2026"],
+    )
+    def test_rejects_bad_values(self, tmp_path: Path, bad: str) -> None:
+        cfg_file = tmp_path / "c.toml"
+        cfg_file.write_text(f"[output]\ntime_anchor = {bad}\n")
+        with pytest.raises(ValueError, match="time_anchor"):
+            load_config(cfg_file)
+
+    @pytest.mark.requirement("L2-WRT-030")
+    def test_override_replaces_and_absent_override_keeps(self) -> None:
+        cfg = DecoderConfig(time_anchor="2026-07-11T15:00:00Z")
+        assert cfg.with_overrides(time_anchor=None).time_anchor == "2026-07-11T15:00:00Z"
+        new = cfg.with_overrides(time_anchor="2027-01-01T00:00:00+01:00")
+        assert new.time_anchor == "2027-01-01T00:00:00+01:00"
+
+
 class TestDeltaScopeKey:
     """`[merge] delta_scope` (L2-MRG-005). Same names, default, and rejection
     behavior as the Rust loader (L3-WRT-004)."""

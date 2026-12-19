@@ -3129,3 +3129,122 @@ fn decode_parquet_compression_and_row_group_rows() {
     ]);
     assert_eq!(exit_code(&out), 5);
 }
+
+/// `--time-anchor` (L2-WRT-030): a malformed anchor is a usage error, a bad one in the
+/// config file a config error; an anchor where it cannot apply -- a calendar-locked
+/// recording, a Standard one without a tick rate -- fails the decode with exit 2 and
+/// commits nothing; and a merge with an anchor is a usage error before any input is read.
+/// Where it applies, the decode succeeds.
+/// Requirements: L2-WRT-030, L1-EXIT-002, L1-EXIT-007
+#[cfg(feature = "parquet")]
+#[test]
+fn time_anchor_is_refused_where_it_cannot_apply() {
+    let tmp = TempDir::new();
+    let locked = tmp.write("locked.mie", &one_valid_record());
+    let freerun = tmp.write("freerun.mie", &freerun_record());
+    let output = tmp.path().join("out.parquet");
+    let decode = |input: &Path, extra: &[&str]| {
+        let mut args: Vec<std::ffi::OsString> = vec!["decode".into(), input.into()];
+        args.extend(["--format", "parquet", "-o"].map(Into::into));
+        args.push(output.clone().into());
+        args.extend(extra.iter().map(Into::into));
+        run(args)
+    };
+    let stderr = |o: &Output| String::from_utf8_lossy(&o.stderr).into_owned();
+
+    let out = decode(&freerun, &["--time-anchor", "2026-02-30T00:00:00Z"]);
+    assert_eq!(exit_code(&out), 4);
+    assert!(
+        stderr(&out).contains("invalid --time-anchor"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(stderr(&out).contains("does not exist"), "{}", stderr(&out));
+
+    let config = tmp.write(
+        "a.toml",
+        b"[output]\ntime_anchor = \"2026-07-11T15:00:00\"\n",
+    );
+    let out = run([
+        std::ffi::OsStr::new("--config"),
+        config.as_os_str(),
+        std::ffi::OsStr::new("decode"),
+        freerun.as_os_str(),
+        std::ffi::OsStr::new("--format"),
+        std::ffi::OsStr::new("parquet"),
+        std::ffi::OsStr::new("-o"),
+        output.as_os_str(),
+    ]);
+    assert_eq!(exit_code(&out), 5);
+    assert!(
+        stderr(&out).contains("Invalid output.time_anchor") && stderr(&out).contains("zone"),
+        "{}",
+        stderr(&out)
+    );
+
+    let anchor = ["--time-anchor", "2026-07-11T15:00:00+02:00"];
+    let out = decode(&locked, &anchor);
+    assert_eq!(exit_code(&out), 2);
+    assert!(stderr(&out).contains("calendar-locked"), "{}", stderr(&out));
+
+    // The conformance suite's Standard recording, as its runner writes it.
+    let text = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/conformance/inputs/standard-timestamps.hex"),
+    )
+    .unwrap();
+    let digits: String = text
+        .lines()
+        .map(|l| {
+            l.split('#')
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .collect::<String>()
+        })
+        .collect();
+    let standard_rec = tmp.write("standard.mie", &hex(&digits));
+    let standard = [&anchor[..], &["--input-time-format", "standard"]].concat();
+    let out = decode(&standard_rec, &standard);
+    assert_eq!(exit_code(&out), 2);
+    assert!(
+        stderr(&out).contains("--standard-tick-rate-hz"),
+        "{}",
+        stderr(&out)
+    );
+
+    let out = run([
+        std::ffi::OsStr::new("decode"),
+        locked.as_os_str(),
+        freerun.as_os_str(),
+        std::ffi::OsStr::new("--time-anchor"),
+        std::ffi::OsStr::new("2026-07-11T15:00:00Z"),
+        std::ffi::OsStr::new("-o"),
+        tmp.path().join("merged.csv").as_os_str(),
+    ]);
+    assert_eq!(exit_code(&out), 4);
+    assert!(
+        stderr(&out).contains("names when one recording started"),
+        "{}",
+        stderr(&out)
+    );
+    let mut left: Vec<_> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        ["a.toml", "freerun.mie", "locked.mie", "standard.mie"],
+        "nothing written"
+    );
+
+    let out = decode(&freerun, &anchor);
+    assert_eq!(exit_code(&out), 0, "{}", stderr(&out));
+    assert!(is_parquet(&std::fs::read(&output).unwrap()));
+    let out = decode(&locked, &["--year", "2026", "--utc-offset", "-05:00"]);
+    assert_eq!(exit_code(&out), 0, "{}", stderr(&out));
+    let rate = [&standard[..], &["--standard-tick-rate-hz", "1000000"]].concat();
+    let out = decode(&standard_rec, &rate);
+    assert_eq!(exit_code(&out), 0, "{}", stderr(&out));
+}

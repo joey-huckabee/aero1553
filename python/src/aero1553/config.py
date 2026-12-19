@@ -212,6 +212,11 @@ class DecoderConfig:
     #: L2-WRT-025: offset from UTC in minutes for the ``iso`` zone
     #: designator. Zero renders as ``Z``.
     utc_offset_minutes: int = 0
+    #: L2-WRT-030: the real time of the recording's first record, as written
+    #: (``YYYY-MM-DDTHH:MM:SS[.ffffff]`` and ``Z`` or ``+HH:MM`` / ``-HH:MM``).
+    #: Makes a freerun IRIG or Standard recording's Parquet TIME_STAMP a
+    #: timestamp. Set via ``output.time_anchor`` or ``--time-anchor``.
+    time_anchor: str | None = None
     allow_partial: bool = False
     #: L2-DEC-015: number of records the timestamp-format auto-detect
     #: probe walks before committing to IRIG vs Standard. Range
@@ -303,6 +308,7 @@ class DecoderConfig:
             output_time_format=self._override_present(kwargs, "output_time_format"),
             year=self._override_present(kwargs, "year"),
             utc_offset_minutes=self._override_present(kwargs, "utc_offset_minutes"),
+            time_anchor=self._override_present(kwargs, "time_anchor"),
             allow_partial=self._override_present(kwargs, "allow_partial"),
             detect_records=self._override_present(kwargs, "detect_records"),
             lookahead_records=self._override_present(kwargs, "lookahead_records"),

@@ -11,6 +11,11 @@ small golden recording under the options that shape the output.
 
 The rendering is this file's own: a word is four upper-case hexadecimal digits, ``DELTA``
 six decimals, ``RT`` a decimal integer, text as it is, and a null an empty cell.
+
+``TIME_STAMP`` is a 64-bit integer whose meaning depends on the recording and on what the
+operator supplied (L2-WRT-030). It is rendered back to the CSV's text by Python's own
+``datetime`` and integer arithmetic -- never by the decoder -- from the decode's year, UTC
+offset, time anchor and tick rate, read from its command line and config file.
 """
 
 from __future__ import annotations
@@ -18,6 +23,8 @@ from __future__ import annotations
 import csv
 import importlib.util
 import json
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +32,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+import tomllib
 
 from aero1553.cli import main
 
@@ -74,6 +82,128 @@ def _command(case: dict[str, Any], sources: list[Path], output: Path) -> list[st
     ]
 
 
+MICROS_PER_DAY = 86_400_000_000
+EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+@dataclass
+class TimeContext:
+    """What a decode was told about time: the settings L2-WRT-030 types TIME_STAMP by, and
+    the CSV rendering its text is in."""
+
+    csv_format: str = "doy"
+    year: int | None = None
+    utc_offset_minutes: int = 0
+    anchor: str | None = None
+    tick_rate_hz: float | None = None
+    # A freerun recording's `doy` text looks like a locked one's; the caller says which.
+    freerun: bool = False
+
+    @classmethod
+    def of(cls, argv: list[str]) -> TimeContext:
+        """The settings in `argv` and the config file it names; a flag beats the config."""
+        ctx = cls()
+        flags: dict[str, str] = {}
+        i = 0
+        while i < len(argv):
+            arg = argv[i]
+            name, eq, value = arg.partition("=")
+            if name.startswith("--") and not eq and i + 1 < len(argv):
+                value = argv[i + 1]
+            flags[name] = value
+            i += 1
+        if "--config" in flags:
+            doc = tomllib.loads(Path(flags["--config"]).read_text(encoding="utf-8"))
+            output, decode = doc.get("output", {}), doc.get("decode", {})
+            ctx.csv_format = output.get("output_time_format", ctx.csv_format).lower()
+            ctx.year = output.get("year")
+            ctx.utc_offset_minutes = _offset_minutes(output.get("utc_offset", "Z"))
+            ctx.anchor = output.get("time_anchor")
+            rate = decode.get("standard_tick_rate_hz")
+            ctx.tick_rate_hz = None if rate is None else float(rate)
+        if "--output-time-format" in flags:
+            ctx.csv_format = flags["--output-time-format"].strip().lower()
+        if "--year" in flags:
+            ctx.year = int(flags["--year"].strip())
+        if "--utc-offset" in flags:
+            ctx.utc_offset_minutes = _offset_minutes(flags["--utc-offset"].strip())
+        if "--time-anchor" in flags:
+            ctx.anchor = flags["--time-anchor"]
+        if "--standard-tick-rate-hz" in flags:
+            ctx.tick_rate_hz = float(flags["--standard-tick-rate-hz"].strip())
+        return ctx
+
+    def zone(self) -> timezone:
+        return timezone(timedelta(minutes=self.utc_offset_minutes))
+
+    def anchor_micros(self) -> int:
+        assert self.anchor is not None
+        return (datetime.fromisoformat(self.anchor) - EPOCH) // timedelta(microseconds=1)
+
+
+def _offset_minutes(text: str) -> int:
+    if text.upper() == "Z":
+        return 0
+    sign = -1 if text[0] == "-" else 1
+    return sign * (int(text[1:3]) * 60 + int(text[4:6]))
+
+
+def _irig_micros(text: str) -> int:
+    """A `doy` CSV cell, `DAY:HH:MM:SS.uuuuuu`, in microseconds since 00:00:00 on day 1."""
+    day, hour, minute, rest = text.split(":")
+    second, micro = rest.split(".")
+    seconds = (int(hour) * 60 + int(minute)) * 60 + int(second)
+    return (int(day) - 1) * MICROS_PER_DAY + seconds * 1_000_000 + int(micro)
+
+
+def _irig_text(micros: int) -> str:
+    """Microseconds since 00:00:00 on day 1 as a `doy` CSV cell."""
+    day, rest = divmod(micros, MICROS_PER_DAY)
+    seconds, micro = divmod(rest, 1_000_000)
+    minutes, second = divmod(seconds, 60)
+    hour, minute = divmod(minutes, 60)
+    return f"{day + 1}:{hour:02d}:{minute:02d}:{second:02d}.{micro:06d}"
+
+
+def time_kind(ctx: TimeContext, first: str) -> str:
+    """The kind L2-WRT-030 gives a file whose recording's first CSV cell is `first`."""
+    standard = first.startswith("0x")
+    if ctx.anchor is not None:
+        return "timestamp-anchored"
+    if standard:
+        return "standard-ticks"
+    if ctx.freerun or first.split(":", 1)[0] == "0":
+        # Day 0 is only ever freerun; otherwise the caller says, as the CSV cannot.
+        return "freerun-us"
+    return "irig-us-of-year" if ctx.year is None else "timestamp-utc"
+
+
+def time_text(ctx: TimeContext, kind: str, first: str, value: int) -> str:
+    """The CSV's TIME_STAMP cell for a Parquet `value`, rendered by Python alone."""
+    if kind == "standard-ticks":
+        return f"0x{value:08X}"
+    if kind in ("irig-us-of-year", "freerun-us"):
+        return _irig_text(value)
+    if kind == "timestamp-utc":
+        local = (EPOCH + timedelta(microseconds=value)).astimezone(ctx.zone())
+        clock = local.strftime("%H:%M:%S.%f")
+        if ctx.csv_format == "iso":
+            zone = "Z" if ctx.utc_offset_minutes == 0 else local.strftime("%z")
+            zone = zone if zone == "Z" else f"{zone[:3]}:{zone[3:]}"
+            return local.strftime("%Y-%m-%dT") + clock + zone
+        if ctx.csv_format == "dom":
+            return f"{local.day:02d}:{clock}"
+        return f"{local.timetuple().tm_yday}:{clock}"
+    assert kind == "timestamp-anchored", kind
+    since_anchor = value - ctx.anchor_micros()
+    if first.startswith("0x"):
+        assert ctx.tick_rate_hz is not None and ctx.tick_rate_hz <= 1e6
+        # Exact at a rate of at most 1 MHz: each tick is a distinct microsecond.
+        ticks = round(since_anchor * ctx.tick_rate_hz / 1_000_000) + int(first, 16)
+        return f"0x{ticks % 2**32:08X}"
+    return _irig_text(_irig_micros(first) + since_anchor)
+
+
 WORDS = {f"WD{i:02d}" for i in range(1, 33)} | {"STAT", "CMD", "ERROR_CODE"}
 INT16 = {"RT"}
 DOUBLE = {"DELTA"}
@@ -95,7 +225,9 @@ def _check_schema(table: pa.Table, path: Path) -> None:
     """The types L2-WRT-029 clause 1 names, every column nullable."""
     for field in table.schema:
         assert field.nullable, f"{path.name}: {field.name} is not nullable"
-        if field.name in WORDS:
+        if field.name == "TIME_STAMP":
+            want = pa.int64()
+        elif field.name in WORDS:
             want = pa.int32()
         elif field.name in INT16:
             want = pa.int16()
@@ -108,8 +240,13 @@ def _check_schema(table: pa.Table, path: Path) -> None:
     assert metadata.created_by.startswith("tablekit "), metadata.created_by
 
 
-def assert_same_table(parquet_path: Path, csv_path: Path) -> int:
-    """The Parquet file at `parquet_path` holds the CSV at `csv_path`, cell for cell."""
+def assert_same_table(
+    parquet_path: Path, csv_path: Path, ctx: TimeContext | None = None, first: str | None = None
+) -> int:
+    """The Parquet file at `parquet_path` holds the CSV at `csv_path`, cell for cell, under
+    the time settings `ctx`; `first` is the recording's first TIME_STAMP cell, which the
+    file's first row is unless a filter dropped it."""
+    ctx = ctx or TimeContext()
     table = pq.read_table(parquet_path)
     _check_schema(table, parquet_path)
     with csv_path.open(newline="", encoding="utf-8") as fh:
@@ -118,6 +255,10 @@ def assert_same_table(parquet_path: Path, csv_path: Path) -> int:
     assert table.column_names == header
     assert table.num_rows == len(body), (parquet_path.name, table.num_rows, len(body))
     columns = [table.column(name).to_pylist() for name in header]
+    if body:
+        first = first or body[0][0]
+        kind = time_kind(ctx, first)
+        columns[0] = [time_text(ctx, kind, first, v) for v in columns[0]]
     for r, row in enumerate(body):
         got = [_cell(name, column[r]) for name, column in zip(header, columns, strict=True)]
         if got != row:
@@ -185,7 +326,7 @@ def test_every_conformance_decode_is_the_csv(tmp_path: Path, case: dict[str, Any
     pairs = _pairs(tmp_path)
     assert pairs, "the decode wrote nothing"
     for parquet_path, csv_path in pairs:
-        assert_same_table(parquet_path, csv_path)
+        assert_same_table(parquet_path, csv_path, TimeContext.of(argv))
 
 
 @pytest.fixture(scope="module")
@@ -206,11 +347,28 @@ GOLDEN_OPTIONS = {
     # No effect on the CSV; the Parquet must still be the CSV under each.
     "zstd": ["--parquet-compression", "zstd"],
     "small-row-groups": ["--parquet-row-group-rows", "100", "--parquet-compression", "none"],
+    # L2-WRT-030: what TIME_STAMP holds. A year makes a calendar-locked recording's a UTC
+    # instant (the CSV stays `doy`); an anchor makes a freerun or Standard one's an instant.
+    "year": ["--year", "2024"],
+    "year-offset": ["--year", "2024", "--utc-offset", "+09:30"],
+    "anchored": [
+        "--time-anchor",
+        "2026-07-11T15:00:00.25-05:30",
+        "--standard-tick-rate-hz",
+        "1000000",
+    ],
+    "anchored-before-1970": [
+        "--time-anchor",
+        "1969-12-31T23:59:59.999999Z",
+        "--standard-tick-rate-hz",
+        "32768",
+    ],
 }
 
 
 @pytest.mark.requirement("L1-OUT-005")
 @pytest.mark.requirement("L2-WRT-029")
+@pytest.mark.requirement("L2-WRT-030")
 @pytest.mark.parametrize("option", GOLDEN_OPTIONS, ids=str)
 @pytest.mark.parametrize("name", ["a-small", "b-small", "standard-small", "freerun-small"])
 def test_every_golden_decode_is_the_csv(
@@ -218,13 +376,74 @@ def test_every_golden_decode_is_the_csv(
 ) -> None:
     """Each small golden recording, under each option that shapes the output."""
     flags = GOLDEN_OPTIONS[option]
-    if name in ("standard-small", "freerun-small") and "--year" in flags:
+    if name in ("standard-small", "freerun-small") and "--output-time-format" in flags:
         pytest.skip("a calendar rendering of an unanchored clock is refused (L2-WRT-026)")
+    if name in ("a-small", "b-small") and "--time-anchor" in flags:
+        pytest.skip("an anchor on a calendar-locked clock is refused (L2-WRT-030)")
     output = tmp_path / "out.csv"
     argv = ["decode", str(recordings[name]), "-o", str(output), *flags]
     assert _decode_both(tmp_path, argv, output, set()) == 0
-    rows = sum(assert_same_table(p, c) for p, c in _pairs(tmp_path))
+    ctx = TimeContext.of(argv)
+    ctx.freerun = name == "freerun-small"
+    rows = sum(assert_same_table(p, c, ctx) for p, c in _pairs(tmp_path))
     assert rows > 0
+
+
+ANCHORS = [
+    "2026-07-11T15:00:00Z",
+    "2026-07-11T15:00:00z",
+    "2024-02-29T23:59:59.999999+14:00",
+    "2000-03-01T00:00:00.5-12:00",
+    "1970-01-01T00:00:00Z",
+    "1969-12-31T23:59:59.000001+00:00",
+    "0001-01-01T00:00:00+23:59",
+    "9999-12-31T23:59:59.999999-23:59",
+]
+
+
+@pytest.mark.requirement("L2-WRT-030")
+@pytest.mark.parametrize("anchor", ANCHORS)
+def test_an_anchor_is_the_instant_python_reads(
+    tmp_path: Path, recordings: dict[str, Path], anchor: str
+) -> None:
+    """The first record of an anchored file is the anchor, to the microsecond, as Python's
+    own `datetime.fromisoformat` reads it: every offset sign, fractions of every width, a
+    leap day, both sides of 1970 and both ends of the calendar."""
+    output = tmp_path / "out.parquet"
+    argv = ["decode", str(recordings["freerun-small"]), "--format", "parquet"]
+    assert main([*argv, "-o", str(output), "--time-anchor", anchor]) == 0
+    first = pq.read_table(output).column("TIME_STAMP")[0].as_py()
+    want = datetime.fromisoformat(anchor.replace("z", "Z"))
+    assert first == (want - EPOCH) // timedelta(microseconds=1)
+
+
+@pytest.mark.requirement("L2-WRT-030")
+@pytest.mark.parametrize(
+    "anchor",
+    [
+        "2026-07-11T15:00:00",  # no zone: not an instant
+        "2026-07-11 15:00:00Z",  # Python accepts a space; the grammar does not
+        "20260711T150000Z",  # basic format
+        "2026-07-11T15:00Z",  # no seconds
+        "2026-07-11T15:00:00.1234567Z",  # below a microsecond
+        "2025-02-29T00:00:00Z",  # no such day
+        "2026-07-11T24:00:00Z",
+        "2026-07-11T23:59:60Z",  # leap second
+        "2026-07-11T15:00:00+24:00",
+        "0000-01-01T00:00:00Z",
+        "2026-07-11T15:00:00+0200",
+        "",
+    ],
+)
+def test_a_malformed_anchor_is_a_usage_error(
+    tmp_path: Path, recordings: dict[str, Path], anchor: str
+) -> None:
+    """Anything that is not exactly an instant in the grammar is refused before any input
+    is read, even where Python's own reader would accept it."""
+    output = tmp_path / "out.parquet"
+    argv = ["decode", str(recordings["freerun-small"]), "--format", "parquet", "-o", str(output)]
+    assert main([*argv, "--time-anchor", anchor]) == 4
+    assert not output.exists()
 
 
 @pytest.mark.requirement("L1-OUT-005")
@@ -245,7 +464,7 @@ def test_a_merge_is_the_csv(tmp_path: Path, recordings: dict[str, Path], scope: 
     ]
     assert _decode_both(tmp_path, argv, output, set()) == 0
     for parquet_path, csv_path in _pairs(tmp_path):
-        assert assert_same_table(parquet_path, csv_path) > 0
+        assert assert_same_table(parquet_path, csv_path, TimeContext.of(argv)) > 0
 
 
 @pytest.mark.requirement("L2-WRT-029")
@@ -328,7 +547,13 @@ def test_word_columns_hold_numbers(tmp_path: Path, recordings: dict[str, Path]) 
 @pytest.mark.requirement("L2-WRT-029")
 @pytest.mark.parametrize(
     ("column", "value"),
-    [("WD01", "0401"), ("DELTA", "0.123457"), ("ERROR", "ERROR"), ("RT", "")],
+    [
+        ("WD01", "0401"),
+        ("DELTA", "0.123457"),
+        ("ERROR", "ERROR"),
+        ("RT", ""),
+        ("TIME_STAMP", "1:00:00:00.000001"),
+    ],
 )
 def test_the_comparison_catches_one_changed_cell(
     tmp_path: Path, recordings: dict[str, Path], column: str, value: str
@@ -355,8 +580,15 @@ def _doc_block(text: str, marker: str) -> str:
     return after.split("```text\n", 1)[1].split("\n```", 1)[0]
 
 
+def _schema_lines(path: Path) -> list[str]:
+    """PyArrow's schema of `path`, one line a field, as the guide shows it."""
+    schema = pq.ParquetFile(path).schema_arrow.to_string(show_schema_metadata=False)
+    return schema.splitlines()
+
+
 @pytest.mark.requirement("L1-OUT-005")
 @pytest.mark.requirement("L2-WRT-029")
+@pytest.mark.requirement("L2-WRT-030")
 def test_the_user_guide_example_is_what_the_decoder_writes(
     tmp_path: Path, recordings: dict[str, Path]
 ) -> None:
@@ -367,7 +599,9 @@ def test_the_user_guide_example_is_what_the_decoder_writes(
     assert source.name == "golden.draw.data.1553.aa.unused.mie_irig"
     csv_path, parquet_path = tmp_path / "rec.csv", tmp_path / "rec.parquet"
     assert main(["decode", str(source), "-o", str(csv_path)]) == 0
-    assert main(["decode", str(source), "--format", "parquet", "-o", str(parquet_path)]) == 0
+    argv = ["decode", str(source), "--format", "parquet", "--year", "2024"]
+    assert main([*argv, "-o", str(parquet_path)]) == 0
+    assert " ".join(argv[2:]) in guide.replace(f"{source.name} ", "")
     rows = [0, 1, 58, 37]
 
     lines = csv_path.read_text(encoding="utf-8").splitlines()
@@ -381,19 +615,46 @@ def test_the_user_guide_example_is_what_the_decoder_writes(
     cols += ["MUX", "BUS", "DELTA", "ERROR", "ERROR_CODE"]
     assert _doc_block(guide, "parquet-example-table") == df.loc[rows, cols].to_string()
 
-    parquet = pq.ParquetFile(parquet_path)
-    schema = parquet.schema_arrow.to_string(show_schema_metadata=False).splitlines()
-    documented = (
-        "TIME_STAMP: string\n" + guide.split("TIME_STAMP: string\n", 1)[1].split("\n```")[0]
-    )
-    kept = [line for line in documented.splitlines() if not line.startswith("...")]
+    documented = _doc_block(guide, "parquet-example-schema").splitlines()
+    kept = [line for line in documented if not line.startswith("...")]
     words = {f"WD{i:02d}: int32" for i in range(2, 32)}
-    assert kept == [line for line in schema if line not in words]
+    assert kept == [line for line in _schema_lines(parquet_path) if line not in words]
 
+    parquet = pq.ParquetFile(parquet_path)
     meta = parquet.metadata
     assert (meta.num_columns, meta.num_rows, meta.num_row_groups) == (46, 723, 1)
-    assert f"created_by: {meta.created_by}\n" in guide
+    assert f"created_by: {meta.created_by}\n" in _doc_block(guide, "parquet-example-metadata")
     cmd = meta.row_group(0).column(36)
     assert cmd.path_in_schema == "CMD"
     assert (cmd.statistics.min, cmd.statistics.max, cmd.statistics.null_count) == (10256, 63970, 33)
     assert cmd.compression == "ZSTD"
+
+
+@pytest.mark.requirement("L2-WRT-030")
+def test_the_user_guide_time_stamp_values_are_the_decoders(
+    tmp_path: Path, recordings: dict[str, Path]
+) -> None:
+    """The guide's table of one record's TIME_STAMP under each decode holds the values the
+    decoder writes, and Python's datetime reads each as the guide says."""
+    guide = (ROOT / "docs" / "USER-GUIDE.md").read_text(encoding="utf-8")
+    table = guide.split("<!-- parquet-time-kinds -->\n", 1)[1].split("\n\n", 1)[0]
+    documented = {}
+    for line in table.splitlines()[2:]:
+        decode, value, _ = (cell.strip().strip("`") for cell in line.strip("|").split("|"))
+        documented[decode] = int(value)
+    output = tmp_path / "out.parquet"
+    argv = ["decode", str(recordings["a-small"]), "--format", "parquet", "-o", str(output)]
+    for decode, value in documented.items():
+        flags = [] if decode == "nothing" else decode.split()
+        assert main([*argv, *flags]) == 0
+        first = pq.read_table(output).column("TIME_STAMP")[0].as_py()
+        if isinstance(first, datetime):
+            first = (first - EPOCH) // timedelta(microseconds=1)
+        assert first == value, decode
+    year_start = datetime(2024, 1, 1, tzinfo=UTC)
+    assert year_start + timedelta(microseconds=documented["nothing"]) == datetime(
+        2024, 12, 30, 23, 59, 59, 950175, tzinfo=UTC
+    )
+    assert EPOCH + timedelta(microseconds=documented["--year 2024"]) == datetime(
+        2024, 12, 30, 23, 59, 59, 950175, tzinfo=UTC
+    )

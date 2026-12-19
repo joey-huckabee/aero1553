@@ -84,6 +84,12 @@ pub fn load_config(py: Python<'_>, path: PathBuf) -> PyResult<Bound<'_, PyDict>>
     d.set_item("output_time_format", c.output_time_format as u8)?;
     d.set_item("year", c.year)?;
     d.set_item("utc_offset_minutes", c.utc_offset_minutes)?;
+    d.set_item(
+        "time_anchor",
+        c.time_anchor
+            .as_ref()
+            .map(aero1553::timebase::TimeAnchor::as_str),
+    )?;
     d.set_item("allow_partial", c.allow_partial)?;
     d.set_item("detect_records", c.detect_records)?;
     d.set_item("lookahead_records", c.lookahead_records)?;

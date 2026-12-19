@@ -146,6 +146,14 @@ pub enum MieError {
     /// this request" class it shares with `TimestampFormatMismatch`.
     CalendarUnavailable { detail: String },
 
+    /// L2-WRT-030: a Parquet `TIME_STAMP` cannot be typed as the settings ask -- an anchor
+    /// was given for a calendar-locked recording, or for a Standard one without a tick
+    /// rate; a record's day-of-year does not exist in the year; or an anchored value left
+    /// a timestamp's range. Raised at the first record, or at the offending one, before
+    /// anything is committed; `detail` names the reason. Exit class `2`, as
+    /// `CalendarUnavailable`.
+    TimeStampUnavailable { detail: String },
+
     /// L1-EXIT-009: a multi-file merge cannot order its inputs on a common
     /// absolute timeline — one input is Standard-format, leads with a
     /// freerun IRIG record, or the set mixes timestamp formats. Raised
@@ -194,6 +202,7 @@ pub enum MieErrorKind {
     MergeInputsDropped,
     TimestampFormatMismatch,
     CalendarUnavailable,
+    TimeStampUnavailable,
     IncompatibleMergeInputs,
     NonMonotonicInput,
 }
@@ -220,6 +229,7 @@ impl MieError {
             Self::MergeInputsDropped { .. } => MieErrorKind::MergeInputsDropped,
             Self::TimestampFormatMismatch { .. } => MieErrorKind::TimestampFormatMismatch,
             Self::CalendarUnavailable { .. } => MieErrorKind::CalendarUnavailable,
+            Self::TimeStampUnavailable { .. } => MieErrorKind::TimeStampUnavailable,
             Self::IncompatibleMergeInputs { .. } => MieErrorKind::IncompatibleMergeInputs,
             Self::NonMonotonicInput { .. } => MieErrorKind::NonMonotonicInput,
         }
@@ -442,6 +452,11 @@ impl fmt::Display for MieError {
                  no timezone, so a calendar rendering is refused rather than guessed at. \
                  Use --output-time-format doy to write the day-of-year form instead."
             ),
+            Self::TimeStampUnavailable { detail } => write!(
+                f,
+                "Cannot write the Parquet TIME_STAMP: {detail}. See docs/USER-GUIDE.md, \
+                 \"What TIME_STAMP holds in a Parquet file\"."
+            ),
             Self::IncompatibleMergeInputs {
                 file_index,
                 path,
@@ -567,6 +582,7 @@ mod tests {
             K::HomogeneousPayload,
             K::TimestampFormatMismatch,
             K::CalendarUnavailable,
+            K::TimeStampUnavailable,
             K::IncompatibleMergeInputs,
             K::InputOutputCollision,
             K::ClobberRefused,
@@ -596,13 +612,14 @@ mod tests {
                 | K::MergeInputsDropped
                 | K::TimestampFormatMismatch
                 | K::CalendarUnavailable
+                | K::TimeStampUnavailable
                 | K::IncompatibleMergeInputs
                 | K::NonMonotonicInput => {}
             }
         }
         let listed = RECORD.len() + FILE.len() + NEITHER.len();
         assert_eq!(
-            listed, 20,
+            listed, 21,
             "every MieErrorKind variant must appear in exactly one list; \
              add the new variant to RECORD, FILE or NEITHER (and to the \
              matching Python base class)"
@@ -706,6 +723,9 @@ mod tests {
             },
             MieErrorKind::CalendarUnavailable => {
                 MieError::CalendarUnavailable { detail: "x".into() }
+            }
+            MieErrorKind::TimeStampUnavailable => {
+                MieError::TimeStampUnavailable { detail: "x".into() }
             }
         }
     }

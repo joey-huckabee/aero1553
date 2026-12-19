@@ -94,13 +94,15 @@ impl ParquetCompression {
 pub const DEFAULT_PARQUET_ROW_GROUP_ROWS: usize = 65_536;
 
 /// The settings a Parquet output takes beyond [`WriteOptions`] (L2-WRT-029).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ParquetSettings {
     /// How pages are compressed.
     pub compression: ParquetCompression,
     /// Records per row group, at least 1. There is no upper limit: memory grows with it,
     /// and a value too large for the machine is the caller's to choose.
     pub row_group_rows: usize,
+    /// What the typed `TIME_STAMP` column can know beyond the recording (L2-WRT-030).
+    pub time: crate::timebase::TimeSettings,
 }
 
 impl Default for ParquetSettings {
@@ -108,6 +110,7 @@ impl Default for ParquetSettings {
         Self {
             compression: ParquetCompression::default(),
             row_group_rows: DEFAULT_PARQUET_ROW_GROUP_ROWS,
+            time: crate::timebase::TimeSettings::default(),
         }
     }
 }
@@ -672,7 +675,7 @@ impl<W: Write> CsvWriter<W> {
 
 /// Turn a [`CalendarError`] into the operator-facing `detail` of a
 /// [`MieError::CalendarUnavailable`], naming the record it came from.
-fn describe_calendar_error(err: CalendarError, file_offset: u64) -> String {
+pub(crate) fn describe_calendar_error(err: CalendarError, file_offset: u64) -> String {
     match err {
         CalendarError::MissingYear => "no year was configured; set [output] year \
              or pass --year YYYY"

@@ -192,7 +192,12 @@ disk to CSV:
    (`--parquet-row-group-rows`, default 65,536) on the calling thread and encoded by
    tablekit-parquet (`--parquet-compression`, default zstd) -- on a thread of its own per
    file when `--threads` is above 0. It commits through the CSV's `AtomicCsvFile` and commit
-   helpers, so the two formats keep one set of destination rules.
+   helpers, so the two formats keep one set of destination rules. Its `TIME_STAMP` is not
+   the CSV's text but a 64-bit integer from **`timebase.rs`** (L2-WRT-030): one of five
+   kinds (a UTC timestamp, an anchored timestamp, or the recording's own count), settled
+   from the recording's first record, which the CLI notes *before* the filters
+   (`execute_decode_or_merge`'s `note_start`) so a filter cannot move an anchor. The kind,
+   year, offset and anchor go in every file's footer metadata, each key always present.
 9. **`config.rs`**: hand-rolled TOML loader for our flat schema: sections and `key = value` with
    strings, booleans, single-line arrays, and numbers in TOML 1.0's grammar (separators and
    `0x` / `0o` / `0b` since 5.9.0, L2-CFG-014). Produces `DecoderConfig`. Precedence: **CLI
@@ -301,7 +306,9 @@ be added without classifying it on both sides.
   group (`--parquet-row-group-rows`, default 65,536, deliberately uncapped: the
   operator sizes it to the machine), never the file.
 - **A Parquet file is the CSV in another encoding** (`L1-OUT-005`, `L2-WRT-029`): same rows,
-  same columns, a null exactly where the CSV's cell is empty. A change to what the CSV writes
+  same columns, a null exactly where the CSV's cell is empty. The one exception is
+  `TIME_STAMP`, a number whose meaning the file's metadata states (`L2-WRT-030`); the test
+  renders it back to the CSV's text with Python's `datetime`, never the decoder's code. A change to what the CSV writes
   changes the Parquet file with it; `python/tests/test_parquet.py` compares the two cell by
   cell over the conformance corpus and the golden recordings, read by PyArrow.
 - **N-record look-ahead in `sync.rs`** (default 2, configurable per L2-SYN-026). Don't remove

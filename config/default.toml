@@ -363,6 +363,9 @@ no_clobber = false
 # `doy` and are REFUSED under `iso`/`dom` — a counter has no calendar date.
 # The same applies to freerun IRIG recordings.
 #
+# No effect on Parquet output, whose TIME_STAMP is a number (L2-WRT-030):
+# `year`, `utc_offset` and `time_anchor` decide what that number means.
+#
 # CLI override: --output-time-format
 #
 # Default: "doy"
@@ -383,6 +386,9 @@ output_time_format = "doy"
 # `iso` or `dom` without it is an error (exit 4) rather than a guess.
 #
 # Ignored entirely by `doy`, which prints the day-of-year field verbatim.
+#
+# Parquet output (L2-WRT-030): makes a calendar-locked recording's TIME_STAMP
+# a UTC timestamp, whatever output_time_format says.
 #
 # If a record's day-of-year does not exist in the configured year — day 366
 # against a common year — the decode is refused rather than rolled into
@@ -408,11 +414,37 @@ output_time_format = "doy"
 #
 # An offset of +00:00 renders as "Z". Ignored by `doy` and `dom`.
 #
+# Parquet output (L2-WRT-030): with `year`, the recording clock's offset from
+# UTC; the stored TIME_STAMP is always UTC, so here the offset shifts it.
+#
 # CLI override: --utc-offset
 #
 # Default: "+00:00" (UTC)
 # ──────────────────────────────────────────────────────────────────────────
 utc_offset = "+00:00"
+
+# ──────────────────────────────────────────────────────────────────────────
+# Real time of the recording's first record, for Parquet output (L2-WRT-030).
+#
+# A freerun IRIG clock counts from wherever it started, and a Standard counter
+# has no epoch. The anchor says when the first record (before any filter)
+# happened; every record's Parquet TIME_STAMP is then the anchor plus its
+# distance from the first on the card's clock. A Standard recording also needs
+# [decode] standard_tick_rate_hz. No effect on CSV output.
+#
+#   "2026-07-11T15:00:00Z"            UTC
+#   "2026-07-11T10:00:00.25-05:00"    the same instant plus 0.25 s, written at -05:00
+#
+# The zone is required. An anchor on a calendar-locked recording (use `year`)
+# fails the decode with exit 2; with two or more inputs it is a usage error.
+# An anchor belongs to one recording, so prefer --time-anchor per decode to
+# setting it here.
+#
+# CLI override: --time-anchor
+#
+# Default: unset
+# ──────────────────────────────────────────────────────────────────────────
+# time_anchor = "2026-07-11T15:00:00Z"
 
 # ──────────────────────────────────────────────────────────────────────────
 # Canonical row order: equal-timestamp run cap (L1-OUT-003 / L2-WRT-022).

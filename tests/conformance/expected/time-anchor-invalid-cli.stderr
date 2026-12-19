@@ -1,0 +1,3 @@
+ERROR [aero1553::cli] invalid --time-anchor: "2026-02-29T00:00:00Z": that day does not exist in that month. Expected YYYY-MM-DDTHH:MM:SS[.ffffff] followed by Z or +HH:MM / -HH:MM, e.g. 2026-07-11T15:00:00Z
+Error: invalid --time-anchor: "2026-02-29T00:00:00Z": that day does not exist in that month. Expected YYYY-MM-DDTHH:MM:SS[.ffffff] followed by Z or +HH:MM / -HH:MM, e.g. 2026-07-11T15:00:00Z
+Run 'aero1553 --help' for usage.

@@ -14,24 +14,89 @@
 //! before errors, `.partial` under `--allow-partial`, refused under `--no-clobber` -- through
 //! the same [`AtomicCsvFile`] and commit helpers.
 
+use std::cell::Cell;
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::mpsc;
 use std::thread::{self, ScopedJoinHandle};
 
-use tablekit::{Batch, Column, TableError, Text, Values};
+use tablekit::{Batch, Column, DataType, Field, TableError, Text, Values};
 use tablekit_parquet::{ParquetOptions, ParquetWriter};
 
 use super::{
     AtomicCsvFile, ParquetCompression, ParquetSettings, SplitCommit, WriteOptions, WriteOutcome,
-    commit_single_output, commit_split_outputs, describe_calendar_error, error_path_for,
-    output_fields, partial_or_fail, preflight_output,
+    commit_single_output, commit_split_outputs, error_path_for, output_fields, partial_or_fail,
+    preflight_output,
 };
 use crate::error::{MieError, MieResult};
-use crate::models::{
-    Direction, MAX_DATA_WORDS, MieMessage, OutputTimeFormat, TimeRender, Timestamp,
-};
+use crate::log_warn;
+use crate::models::{Direction, MAX_DATA_WORDS, MieMessage, Timestamp};
+use crate::timebase::{TimeBase, TimeBaseError, TimeSettings};
+
+/// The Parquet file's 46 columns: the CSV's ([`output_fields`]), with `TIME_STAMP` a number
+/// rather than text (L2-WRT-030).
+fn parquet_fields() -> Vec<Field> {
+    let mut fields = output_fields();
+    fields[0].data_type = DataType::I64;
+    fields
+}
+
+/// The typed `TIME_STAMP` one output's files share (L2-WRT-030): resolved at the first record
+/// written, from the recording's first record when the caller knows it, so a filter that drops
+/// the recording's start neither changes the kind nor moves an anchor.
+struct Clock<'a> {
+    settings: &'a TimeSettings,
+    /// The recording's first record's timestamp, set by the caller's reader before the first
+    /// record reaches the writer; `None`, or an empty cell, means the first record written.
+    start: Option<&'a Cell<Option<Timestamp>>>,
+    base: Option<TimeBase>,
+}
+
+impl<'a> Clock<'a> {
+    fn new(settings: &'a TimeSettings, start: Option<&'a Cell<Option<Timestamp>>>) -> Self {
+        Self {
+            settings,
+            start,
+            base: None,
+        }
+    }
+
+    /// `msg`'s `TIME_STAMP` value.
+    fn value(&mut self, msg: &MieMessage) -> MieResult<i64> {
+        let failed = |e: TimeBaseError| MieError::TimeStampUnavailable {
+            detail: e.describe(msg.file_offset),
+        };
+        let base = match self.base.take() {
+            Some(base) => base,
+            None => {
+                let first = self.start.and_then(Cell::get).unwrap_or(msg.timestamp);
+                TimeBase::resolve(&first, self.settings).map_err(failed)?
+            }
+        };
+        self.base.insert(base).value(&msg.timestamp).map_err(failed)
+    }
+
+    /// One WARN for each thing the column holds that its kind does not promise.
+    fn report(&self) {
+        let Some(base) = &self.base else { return };
+        let freerun = base.freerun_in_locked();
+        if freerun > 0 {
+            log_warn!(
+                "{freerun} record(s) carry a freerun IRIG timestamp in a recording that began \
+                 calendar-locked: their TIME_STAMP is the card's free-running clock, which \
+                 carried on from the locked time and may have drifted from it"
+            );
+        }
+        let wraps = base.wraps();
+        if wraps > 0 {
+            log_warn!(
+                "the Standard counter went backwards {wraps} time(s); each was taken as one \
+                 wrap of the 32-bit counter, adding 2^32 ticks to TIME_STAMP"
+            );
+        }
+    }
+}
 
 /// A column that may hold nulls: its values, with a placeholder where a row has none, and
 /// which rows have one.
@@ -101,7 +166,7 @@ impl NullableText {
 struct Rows {
     /// Rows gathered.
     len: usize,
-    time_stamp: Text,
+    time_stamp: Vec<i64>,
     rt: Nullable<u8>,
     msg: NullableText,
     words: Vec<Nullable<u16>>,
@@ -120,7 +185,7 @@ impl Rows {
     fn new() -> Self {
         Self {
             len: 0,
-            time_stamp: Text::new(),
+            time_stamp: Vec::new(),
             rt: Nullable::new(),
             msg: NullableText::new(),
             words: (0..MAX_DATA_WORDS).map(|_| Nullable::new()).collect(),
@@ -135,35 +200,10 @@ impl Rows {
         }
     }
 
-    /// Add `msg` as a row: the values [`super::render_message`] writes to the CSV, typed.
-    ///
-    /// The timestamp is rendered before any column grows, as the CSV renders it before the
-    /// row starts (L2-WRT-025): a calendar rendering that fails leaves every column as it was.
-    fn push(&mut self, msg: &MieMessage, render: TimeRender) -> MieResult<()> {
-        self.scratch.clear();
-        match msg.timestamp {
-            // `DAY:HH:MM:SS.uuuuuu`, byte-identical to `IrigTimestamp::format`.
-            Timestamp::Irig(t) if render.format == OutputTimeFormat::Doy => {
-                let _ = write!(
-                    self.scratch,
-                    "{}:{:02}:{:02}:{:02}.{:06}",
-                    t.day,
-                    t.hour,
-                    t.minute,
-                    t.second,
-                    t.microsecond % 1_000_000
-                );
-            }
-            ts => {
-                let text = ts
-                    .format_with(render)
-                    .map_err(|e| MieError::CalendarUnavailable {
-                        detail: describe_calendar_error(e, msg.file_offset),
-                    })?;
-                self.scratch.push_str(&text);
-            }
-        }
-        self.time_stamp.push(&self.scratch);
+    /// Add `msg` as a row: the values [`super::render_message`] writes to the CSV, typed, with
+    /// `time` as its `TIME_STAMP`.
+    fn push(&mut self, msg: &MieMessage, time: i64) {
+        self.time_stamp.push(time);
 
         match msg.command_word {
             Some(cw) => {
@@ -198,14 +238,13 @@ impl Rows {
         self.error.push(Some(msg.error_label()));
         self.error_code.push(msg.error_word());
         self.len += 1;
-        Ok(())
     }
 
     /// The rows gathered so far as a batch, leaving this empty for the next row group.
     fn take_batch(&mut self) -> Result<Batch, TableError> {
         let rows = std::mem::take(&mut self.len);
         let mut values: Vec<(Values, Option<Vec<bool>>)> = Vec::with_capacity(46);
-        values.push((Values::Text(std::mem::take(&mut self.time_stamp)), None));
+        values.push((Values::I64(std::mem::take(&mut self.time_stamp)), None));
         let (v, p) = self.rt.take();
         values.push((Values::U8(v), Some(p)));
         let (v, p) = self.msg.take();
@@ -232,7 +271,7 @@ impl Rows {
         let (v, p) = self.error_code.take();
         values.push((Values::U16(v), Some(p)));
 
-        let columns = output_fields()
+        let columns = parquet_fields()
             .into_iter()
             .zip(values)
             .map(|(field, (values, present))| match present {
@@ -277,7 +316,7 @@ struct Sink<'s, W: Write + Send> {
 }
 
 /// tablekit's options for `settings`, the rest left at tablekit's defaults.
-fn table_options(settings: ParquetSettings) -> ParquetOptions {
+fn table_options(settings: &ParquetSettings) -> ParquetOptions {
     ParquetOptions {
         compression: match settings.compression {
             ParquetCompression::Snappy => tablekit_parquet::ParquetCompression::Snappy,
@@ -294,10 +333,10 @@ impl<'s, W: Write + Send + 's> Sink<'s, W> {
     fn new<'e>(
         out: W,
         destination: String,
-        settings: ParquetSettings,
+        settings: &ParquetSettings,
         scope: Option<&'s thread::Scope<'s, 'e>>,
     ) -> MieResult<Self> {
-        let writer = ParquetWriter::new(out, output_fields(), &table_options(settings))
+        let writer = ParquetWriter::new(out, parquet_fields(), &table_options(settings))
             .map_err(|e| table_error(&destination, e))?;
         let encoder = match scope {
             None => Encoder::Here(writer),
@@ -322,8 +361,8 @@ impl<'s, W: Write + Send + 's> Sink<'s, W> {
         })
     }
 
-    fn push(&mut self, msg: &MieMessage, render: TimeRender) -> MieResult<()> {
-        self.rows.push(msg, render)?;
+    fn push(&mut self, msg: &MieMessage, time: i64) -> MieResult<()> {
+        self.rows.push(msg, time);
         if self.rows.len == self.group_rows {
             self.write_row_group()?;
         }
@@ -438,18 +477,27 @@ pub fn write_parquet<I>(
 where
     I: IntoIterator<Item = MieResult<MieMessage>>,
 {
-    write_parquet_threaded(messages, output, opts, parquet, super::default_threads())
+    write_parquet_threaded(
+        messages,
+        output,
+        opts,
+        &parquet,
+        super::default_threads(),
+        None,
+    )
 }
 
 /// [`write_parquet`] with the CLI's thread count (`--threads`, L2-WRT-027): `0` encodes on the
 /// calling thread, any other count on one thread per output file. The file is identical at
-/// every count.
+/// every count. `start` is the recording's first timestamp, which the CLI's reader sets before
+/// any filter sees it ([`Clock`]).
 pub(crate) fn write_parquet_threaded<I>(
     messages: I,
     output: &Path,
     opts: WriteOptions,
-    parquet: ParquetSettings,
+    parquet: &ParquetSettings,
     threads: usize,
+    start: Option<&Cell<Option<Timestamp>>>,
 ) -> MieResult<WriteOutcome>
 where
     I: IntoIterator<Item = MieResult<MieMessage>>,
@@ -459,9 +507,12 @@ where
     let (count, partial_info) = thread::scope(|scope| {
         let scope = (threads > 0).then_some(scope);
         let mut sink = Sink::new(&mut atomic, output.display().to_string(), parquet, scope)?;
-        let streamed = messages
-            .into_iter()
-            .try_for_each(|m| sink.push(&m?, opts.time_render));
+        let mut clock = Clock::new(&parquet.time, start);
+        let streamed = messages.into_iter().try_for_each(|m| {
+            let m = m?;
+            sink.push(&m, clock.value(&m)?)
+        });
+        clock.report();
         let partial_info = partial_or_fail(streamed, opts.allow_partial)?;
         MieResult::Ok((sink.finish()?, partial_info))
     })?;
@@ -487,7 +538,14 @@ pub fn write_parquet_split<I>(
 where
     I: IntoIterator<Item = MieResult<MieMessage>>,
 {
-    write_parquet_split_threaded(messages, output, opts, parquet, super::default_threads())
+    write_parquet_split_threaded(
+        messages,
+        output,
+        opts,
+        &parquet,
+        super::default_threads(),
+        None,
+    )
 }
 
 /// [`write_parquet_split`] with the CLI's thread count; see [`write_parquet_threaded`].
@@ -495,8 +553,9 @@ pub(crate) fn write_parquet_split_threaded<I>(
     messages: I,
     output: &Path,
     opts: WriteOptions,
-    parquet: ParquetSettings,
+    parquet: &ParquetSettings,
     threads: usize,
+    start: Option<&Cell<Option<Timestamp>>>,
 ) -> MieResult<WriteOutcome>
 where
     I: IntoIterator<Item = MieResult<MieMessage>>,
@@ -519,14 +578,18 @@ where
             parquet,
             scope,
         )?;
+        // One clock for both files, so they hold the same kind of value.
+        let mut clock = Clock::new(&parquet.time, start);
         let streamed = messages.into_iter().try_for_each(|m| {
             let m = m?;
+            let time = clock.value(&m)?;
             if m.error_label().is_empty() {
-                main.push(&m, opts.time_render)
+                main.push(&m, time)
             } else {
-                errors.push(&m, opts.time_render)
+                errors.push(&m, time)
             }
         });
+        clock.report();
         let partial_info = partial_or_fail(streamed, opts.allow_partial)?;
         let error_rows = errors.written + errors.rows.len as u64;
         let n_errors = if error_rows > 0 { errors.finish()? } else { 0 };
@@ -628,6 +691,10 @@ mod tests {
             Value::Missing => String::new(),
             Value::U16(v) => format!("{v:04X}"),
             Value::U8(v) => v.to_string(),
+            Value::I64(v) => {
+                assert_eq!(name, "TIME_STAMP");
+                v.to_string()
+            }
             Value::F64(v) => {
                 assert_eq!(name, "DELTA");
                 format!("{v:.6}")
@@ -649,8 +716,8 @@ mod tests {
         let msgs = varied(2_000);
         let mut rows = Rows::new();
         for chunk in msgs.chunks(700) {
-            for m in chunk {
-                rows.push(m, TimeRender::doy()).unwrap();
+            for (r, m) in chunk.iter().enumerate() {
+                rows.push(m, i64::try_from(r).unwrap() * 3 - 7);
             }
             let batch = rows.take_batch().unwrap();
             assert_eq!(rows.len, 0);
@@ -659,9 +726,12 @@ mod tests {
             assert_eq!(names.join(","), super::super::CSV_HEADER.trim_end());
             for (r, m) in chunk.iter().enumerate() {
                 let mut csv = Vec::new();
-                super::super::render_message(&mut csv, m, TimeRender::doy(), None).unwrap();
+                super::super::render_message(&mut csv, m, crate::models::TimeRender::doy(), None)
+                    .unwrap();
                 let csv = String::from_utf8(csv).unwrap();
-                let want: Vec<&str> = csv.trim_end().split(',').collect();
+                let mut want: Vec<String> = csv.trim_end().split(',').map(str::to_string).collect();
+                // TIME_STAMP is the value pushed; [`Clock`]'s tests check what it holds.
+                want[0] = (i64::try_from(r).unwrap() * 3 - 7).to_string();
                 let got: Vec<String> = batch
                     .columns()
                     .iter()
@@ -672,51 +742,100 @@ mod tests {
         }
     }
 
-    /// The `TIME_STAMP` renderings other than day-of-year are the CSV's too.
-    /// Requirements: L2-WRT-029, L2-WRT-025
+    /// The clock resolves the kind from the recording's start when the caller noted one, and
+    /// from the first record written otherwise; both files of a split share it.
+    /// Requirements: L2-WRT-030
     #[test]
-    fn calendar_renderings_are_the_csv_renderings() {
-        let m = sample_msg();
-        for render in [
-            TimeRender::new(OutputTimeFormat::Iso, Some(2024), 0).unwrap(),
-            TimeRender::new(OutputTimeFormat::Dom, Some(2023), -330).unwrap(),
-        ] {
-            let mut rows = Rows::new();
-            rows.push(&m, render).unwrap();
-            let batch = rows.take_batch().unwrap();
-            let mut csv = Vec::new();
-            super::super::render_message(&mut csv, &m, render, None).unwrap();
-            let csv = String::from_utf8(csv).unwrap();
-            let want = csv.split(',').next().unwrap();
-            assert_eq!(as_csv("TIME_STAMP", batch.columns()[0].value(0)), want);
-        }
+    fn the_clock_starts_at_the_recording_start() {
+        use crate::timebase::{TimeAnchor, TimeStampKind};
+        let m = sample_msg(); // calendar-locked IRIG
+        let Timestamp::Irig(t) = m.timestamp else {
+            panic!("sample_msg is IRIG")
+        };
+        let us = (i64::from(t.day) - 1) * 86_400_000_000
+            + (i64::from(t.hour) * 3_600 + i64::from(t.minute) * 60 + i64::from(t.second))
+                * 1_000_000
+            + i64::from(t.microsecond % 1_000_000);
+
+        let none = TimeSettings::default();
+        let mut clock = Clock::new(&none, None);
+        assert_eq!(clock.value(&m).unwrap(), us);
+        assert_eq!(
+            clock.base.as_ref().map(TimeBase::kind),
+            Some(TimeStampKind::IrigUsOfYear)
+        );
+
+        // 2024-01-01T00:00:00Z is 19723 days after the epoch.
+        let year = TimeSettings {
+            year: Some(2024),
+            ..TimeSettings::default()
+        };
+        let mut clock = Clock::new(&year, None);
+        assert_eq!(clock.value(&m).unwrap(), 19_723 * 86_400_000_000 + us);
+
+        // A freerun start, noted by the reader before a filter dropped it, makes the file
+        // anchored at that record, and the record written is measured from it.
+        let mut early = t;
+        early.freerun = true;
+        early.second = early.second.saturating_sub(1);
+        let mut written = m.clone();
+        let mut late = t;
+        late.freerun = true;
+        written.timestamp = Timestamp::Irig(late);
+        let anchored = TimeSettings {
+            anchor: Some(TimeAnchor::parse("2026-07-11T15:00:00Z").unwrap()),
+            ..TimeSettings::default()
+        };
+        let start = Cell::new(Some(Timestamp::Irig(early)));
+        let mut clock = Clock::new(&anchored, Some(&start));
+        let anchor = TimeAnchor::parse("2026-07-11T15:00:00Z")
+            .unwrap()
+            .utc_micros();
+        let gap = if t.second == 0 { 0 } else { 1_000_000 };
+        assert_eq!(clock.value(&written).unwrap(), anchor + gap);
+        // An empty cell -- the caller noted nothing -- falls back to the first written.
+        let empty = Cell::new(None);
+        let mut clock = Clock::new(&anchored, Some(&empty));
+        assert_eq!(clock.value(&written).unwrap(), anchor);
     }
 
-    /// A record the calendar cannot place is refused before any column grows, so the rows
-    /// gathered stay aligned; and a decode that meets one commits nothing and leaves no temp.
-    /// Requirements: L2-WRT-029, L2-WRT-026
+    /// A record the year cannot place fails the decode, which commits nothing and leaves
+    /// no temp; so does an anchor on a calendar-locked recording.
+    /// Requirements: L2-WRT-030, L2-WRT-026
     #[test]
-    fn calendar_failure_commits_nothing() {
+    fn time_failure_commits_nothing() {
         let mut bad = sample_msg();
         if let Timestamp::Irig(t) = &mut bad.timestamp {
             *t = IrigTimestamp { day: 366, ..*t };
         }
-        let render = TimeRender::new(OutputTimeFormat::Iso, Some(2023), 0).unwrap();
-        let mut rows = Rows::new();
-        rows.push(&sample_msg(), render).unwrap();
-        assert!(rows.push(&bad, render).is_err());
-        assert_eq!(rows.take_batch().unwrap().rows(), 1);
-
         let dir = scratch();
         let dest = dir.join("out.parquet");
-        let msgs = vec![Ok(sample_msg()), Ok(bad)];
-        let opts = WriteOptions {
-            time_render: render,
-            ..opts()
+        let settings = ParquetSettings {
+            time: TimeSettings {
+                year: Some(2023),
+                ..TimeSettings::default()
+            },
+            ..ParquetSettings::default()
         };
-        let e = write_parquet(msgs, &dest, opts, ParquetSettings::default()).unwrap_err();
-        assert!(matches!(e, MieError::CalendarUnavailable { .. }), "{e:?}");
+        let msgs = vec![Ok(sample_msg()), Ok(bad)];
+        let e = write_parquet(msgs, &dest, opts(), settings).unwrap_err();
+        assert!(matches!(e, MieError::TimeStampUnavailable { .. }), "{e:?}");
         assert_eq!(listing(&dir), Vec::<String>::new());
+
+        let settings = ParquetSettings {
+            time: TimeSettings {
+                anchor: Some(crate::timebase::TimeAnchor::parse("2026-07-11T15:00:00Z").unwrap()),
+                ..TimeSettings::default()
+            },
+            ..ParquetSettings::default()
+        };
+        let e = write_parquet(vec![Ok(sample_msg())], &dest, opts(), settings).unwrap_err();
+        let MieError::TimeStampUnavailable { detail } = e else {
+            panic!("{e:?}")
+        };
+        assert!(detail.contains("calendar-locked"), "{detail}");
+        assert_eq!(listing(&dir), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The file is the same, byte for byte, at every thread count, over several row
@@ -734,8 +853,9 @@ mod tests {
                 msgs.iter().cloned().map(Ok),
                 &dest,
                 opts(),
-                ParquetSettings::default(),
+                &ParquetSettings::default(),
                 threads,
+                None,
             )
             .unwrap();
             assert_eq!(outcome.normal_count, rows as u64);
@@ -763,8 +883,9 @@ mod tests {
                 msgs,
                 &dest,
                 opts(),
-                ParquetSettings::default(),
+                &ParquetSettings::default(),
                 threads,
+                None,
             )
             .unwrap();
             assert_eq!((outcome.normal_count, outcome.error_count), (2, 1));
@@ -776,8 +897,9 @@ mod tests {
                 vec![Ok(sample_msg())],
                 &dest,
                 opts(),
-                ParquetSettings::default(),
+                &ParquetSettings::default(),
                 threads,
+                None,
             )
             .unwrap();
             assert_eq!((outcome.normal_count, outcome.error_count), (1, 0));
@@ -806,9 +928,15 @@ mod tests {
                 allow_partial: true,
                 ..opts()
             };
-            let outcome =
-                write_parquet_threaded(msgs, &dest, opts, ParquetSettings::default(), threads)
-                    .unwrap();
+            let outcome = write_parquet_threaded(
+                msgs,
+                &dest,
+                opts,
+                &ParquetSettings::default(),
+                threads,
+                None,
+            )
+            .unwrap();
             let partial = outcome.partial.unwrap();
             assert_eq!(partial.main_path, dir.join("out.parquet.partial"));
             assert_eq!(outcome.normal_count, 2);
@@ -866,9 +994,9 @@ mod tests {
                     ..ParquetSettings::default()
                 };
                 let scope = (threads > 0).then_some(scope);
-                let mut sink = Sink::new(Vec::new(), "mem".into(), settings, scope).unwrap();
+                let mut sink = Sink::new(Vec::new(), "mem".into(), &settings, scope).unwrap();
                 for (i, m) in varied(25).iter().enumerate() {
-                    sink.push(m, TimeRender::doy()).unwrap();
+                    sink.push(m, 0).unwrap();
                     assert_eq!(sink.written, (i as u64 + 1) / 10 * 10, "after row {i}");
                 }
                 assert_eq!(sink.rows.len, 5);
@@ -880,7 +1008,7 @@ mod tests {
             row_group_rows: 0,
             ..ParquetSettings::default()
         };
-        let sink = Sink::<Vec<u8>>::new(Vec::new(), "mem".into(), settings, None).unwrap();
+        let sink = Sink::<Vec<u8>>::new(Vec::new(), "mem".into(), &settings, None).unwrap();
         assert_eq!(sink.group_rows, 1);
     }
 
@@ -896,6 +1024,7 @@ mod tests {
             let settings = ParquetSettings {
                 compression,
                 row_group_rows: 1_000,
+                ..ParquetSettings::default()
             };
             let mut files = Vec::new();
             for threads in [0, 2] {
@@ -904,8 +1033,9 @@ mod tests {
                     msgs.iter().cloned().map(Ok),
                     &dest,
                     opts(),
-                    settings,
+                    &settings,
                     threads,
+                    None,
                 )
                 .unwrap();
                 assert_eq!(outcome.normal_count, 3_000);

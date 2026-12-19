@@ -1,0 +1,671 @@
+//! Typed time for the Parquet `TIME_STAMP` column (L2-WRT-030).
+//!
+//! The CSV writes a record's time as text, in the rendering `--output-time-format` picks. A
+//! Parquet file stores it as a number instead, and what that number can honestly be depends on
+//! what the recording and the operator know. A recording's first record settles which of five
+//! kinds a file holds ([`TimeStampKind`]):
+//!
+//! | First record | Given | Kind | Value |
+//! |---|---|---|---|
+//! | IRIG, calendar-locked | a year | `timestamp-utc` | the instant, in microseconds since 1970-01-01T00:00:00Z |
+//! | IRIG, calendar-locked | no year | `irig-us-of-year` | microseconds since 00:00:00 on day 1 |
+//! | IRIG, freerun | an anchor | `timestamp-anchored` | the anchor, plus the record's distance from the first on the card's clock |
+//! | IRIG, freerun | no anchor | `freerun-us` | microseconds since 00:00:00 on day 1 of the card's clock |
+//! | Standard | an anchor and a tick rate | `timestamp-anchored` | as above, the ticks converted at the rate |
+//! | Standard | no anchor | `standard-ticks` | the raw 32-bit counter |
+//!
+//! Nothing here rounds a microsecond away: IRIG fields are whole microseconds and every value is
+//! an exact integer count of them. The one conversion that can round is a Standard counter's
+//! ticks to microseconds, which only an anchored Standard file does, at the operator's rate.
+//!
+//! The first record is the recording's, before any filter: an anchor names the moment the
+//! recording started, so it has to be applied to the record that started it.
+
+use crate::config::parse_utc_offset;
+use crate::models::{
+    CalendarError, IrigTimestamp, StandardTimestamp, Timestamp, YEAR_MAX, YEAR_MIN,
+    day_of_year_to_month_day, is_leap_year,
+};
+use crate::text::quote;
+
+/// Microseconds in a day.
+const MICROS_PER_DAY: i64 = 86_400_000_000;
+
+/// A 32-bit counter's period, in ticks.
+const COUNTER_PERIOD: i64 = 1 << 32;
+
+/// Days from 1970-01-01 to `year`-`month`-`day` in the proleptic Gregorian calendar, negative
+/// before 1970.
+///
+/// Howard Hinnant's `days_from_civil`: exact for every date this decoder can name
+/// (years 1 to 9999), with no table and no loop.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let year_of_era = y - era * 400;
+    let month_from_march = (month + 9) % 12;
+    let day_of_year = (153 * month_from_march + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// The real time of a recording's first record, given by the operator as
+/// `YYYY-MM-DDTHH:MM:SS[.ffffff]` followed by `Z` or `+HH:MM` / `-HH:MM`
+/// (`--time-anchor`, `output.time_anchor`, L2-WRT-030).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimeAnchor {
+    text: String,
+    utc_micros: i64,
+}
+
+impl TimeAnchor {
+    /// Parse and validate an anchor. The grammar is ISO 8601's extended form, strictly: a
+    /// four-digit year in `1..=9999`, a date that exists in that year, `T`, a time below
+    /// `24:00:00` (no leap second), one to six fraction digits if any, and a zone. A zone is
+    /// required, because a time without one is not an instant.
+    ///
+    /// # Errors
+    ///
+    /// A message saying what was wrong with `text`, which starts by quoting it; the caller
+    /// prefixes where the value came from (`invalid --time-anchor: `).
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let invalid = |why: &str| {
+            format!(
+                "{}: {why}. Expected YYYY-MM-DDTHH:MM:SS[.ffffff] followed by Z or \
+                 +HH:MM / -HH:MM, e.g. 2026-07-11T15:00:00Z",
+                quote(text)
+            )
+        };
+        let b = text.as_bytes();
+        let digits = |range: std::ops::Range<usize>| -> Option<i64> {
+            let part = b.get(range)?;
+            if part.is_empty() || !part.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            std::str::from_utf8(part).ok()?.parse().ok()
+        };
+        let at = |i: usize, c: u8| b.get(i) == Some(&c);
+        if !(at(4, b'-') && at(7, b'-') && at(10, b'T') && at(13, b':') && at(16, b':')) {
+            return Err(invalid("not in the form YYYY-MM-DDTHH:MM:SS"));
+        }
+        let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
+            digits(0..4),
+            digits(5..7),
+            digits(8..10),
+            digits(11..13),
+            digits(14..16),
+            digits(17..19),
+        ) else {
+            return Err(invalid("a date or time field is not all digits"));
+        };
+        let year_u16 = u16::try_from(year)
+            .ok()
+            .filter(|y| (YEAR_MIN..=YEAR_MAX).contains(y))
+            .ok_or_else(|| invalid("the year must be in [1, 9999]"))?;
+        if !(1..=12).contains(&month) {
+            return Err(invalid("the month must be in [01, 12]"));
+        }
+        let month_lengths = [
+            31,
+            if is_leap_year(year_u16) { 29 } else { 28 },
+            31,
+            30,
+            31,
+            30,
+            31,
+            31,
+            30,
+            31,
+            30,
+            31,
+        ];
+        let month_index = usize::try_from(month - 1).unwrap_or(0);
+        if day < 1 || day > month_lengths[month_index] {
+            return Err(invalid("that day does not exist in that month"));
+        }
+        if hour > 23 || minute > 59 || second > 59 {
+            return Err(invalid("the time must be below 24:00:00"));
+        }
+
+        // An optional fraction of one to six digits, then the zone.
+        let mut rest = 19;
+        let mut micros = 0;
+        if at(rest, b'.') {
+            let start = rest + 1;
+            let end = start + b[start..].iter().take_while(|c| c.is_ascii_digit()).count();
+            let width = end - start;
+            if width == 0 {
+                return Err(invalid("a '.' must be followed by digits"));
+            }
+            if width > 6 {
+                return Err(invalid(
+                    "at most six fraction digits: the decoder's resolution is one microsecond",
+                ));
+            }
+            let fraction = digits(start..end).unwrap_or(0);
+            micros = fraction * 10_i64.pow(u32::try_from(6 - width).unwrap_or(0));
+            rest = end;
+        }
+        let zone = text.get(rest..).unwrap_or("");
+        if zone.is_empty() {
+            return Err(invalid("a zone is required: Z, or +HH:MM / -HH:MM"));
+        }
+        let offset_minutes = parse_utc_offset(zone)
+            .map_err(|_| invalid("the zone must be Z, or +HH:MM / -HH:MM within 23:59"))?;
+
+        let local =
+            (days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second)
+                * 1_000_000
+                + micros;
+        Ok(Self {
+            text: text.to_string(),
+            utc_micros: local - i64::from(offset_minutes) * 60_000_000,
+        })
+    }
+
+    /// The anchor as the operator wrote it.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// The instant, in microseconds since 1970-01-01T00:00:00Z.
+    #[must_use]
+    pub fn utc_micros(&self) -> i64 {
+        self.utc_micros
+    }
+}
+
+/// Which of the five representations a Parquet file's `TIME_STAMP` holds (L2-WRT-030). The
+/// name is the value of the file's `aero1553.time_stamp` metadata key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeStampKind {
+    /// A calendar-locked IRIG recording with a year: the real instant.
+    TimestampUtc,
+    /// A freerun IRIG or Standard recording with an anchor: the anchor plus the card's clock.
+    TimestampAnchored,
+    /// A calendar-locked IRIG recording without a year: microseconds since day 1.
+    IrigUsOfYear,
+    /// A freerun IRIG recording without an anchor: microseconds since day 1 of the card's clock.
+    FreerunUs,
+    /// A Standard recording without an anchor: the raw counter.
+    StandardTicks,
+}
+
+impl TimeStampKind {
+    /// The name the file's `aero1553.time_stamp` metadata records.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TimestampUtc => "timestamp-utc",
+            Self::TimestampAnchored => "timestamp-anchored",
+            Self::IrigUsOfYear => "irig-us-of-year",
+            Self::FreerunUs => "freerun-us",
+            Self::StandardTicks => "standard-ticks",
+        }
+    }
+
+    /// Whether the value is an instant (a Parquet `TIMESTAMP`) rather than a plain count.
+    #[must_use]
+    pub fn is_timestamp(self) -> bool {
+        matches!(self, Self::TimestampUtc | Self::TimestampAnchored)
+    }
+}
+
+/// What the operator told the decoder about time (L2-WRT-030).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TimeSettings {
+    /// The recording's calendar year (`--year`).
+    pub year: Option<u16>,
+    /// The zone an IRIG clock's fields are in, minutes east of UTC (`--utc-offset`); `0` is UTC.
+    pub utc_offset_minutes: i16,
+    /// The real time of the recording's first record (`--time-anchor`).
+    pub anchor: Option<TimeAnchor>,
+    /// A Standard counter's rate (`--standard-tick-rate-hz`).
+    pub standard_tick_rate_hz: Option<f64>,
+}
+
+/// Why a recording's time cannot be typed the way the settings ask.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TimeBaseError {
+    /// `--time-anchor` was given for a calendar-locked IRIG recording, whose own clock is real.
+    AnchorOnLockedClock,
+    /// `--time-anchor` was given for a Standard recording without a tick rate.
+    AnchorWithoutTickRate,
+    /// A record's time does not fit the file's kind (see the detail).
+    Calendar(CalendarError),
+    /// An anchored value left the range a timestamp can hold.
+    OutOfRange,
+}
+
+impl TimeBaseError {
+    /// What went wrong, for an operator: `file_offset` is the record's.
+    #[must_use]
+    pub fn describe(&self, file_offset: u64) -> String {
+        match self {
+            Self::AnchorOnLockedClock => "--time-anchor / output.time_anchor was given, but \
+                 this recording is calendar-locked IRIG: its own clock is real time. Remove \
+                 the anchor, and give --year for a timestamp"
+                .to_string(),
+            Self::AnchorWithoutTickRate => "--time-anchor / output.time_anchor was given for a \
+                 Standard recording, whose counter has no unit without a rate. Give \
+                 --standard-tick-rate-hz as well"
+                .to_string(),
+            Self::Calendar(e) => crate::writer::describe_calendar_error(*e, file_offset),
+            Self::OutOfRange => format!(
+                "the record at offset 0x{file_offset:X} is too far from the time anchor \
+                 to be a timestamp"
+            ),
+        }
+    }
+}
+
+/// The typed `TIME_STAMP` of one output: its kind, and the state turning each record's
+/// timestamp into a value (L2-WRT-030). Resolved once, from the recording's first record.
+#[derive(Debug, Clone)]
+pub struct TimeBase {
+    kind: TimeStampKind,
+    /// `timestamp-utc`: microseconds from the epoch to 00:00:00 local on January 1st of the
+    /// year, shifted to UTC.
+    year_start: i64,
+    year: u16,
+    /// `timestamp-anchored`: the anchor, and the first record's own clock reading.
+    anchor: i64,
+    first_irig: i64,
+    first_ticks: i64,
+    tick_rate_hz: f64,
+    /// Standard: the previous raw reading and the wraps counted so far.
+    previous_ticks: Option<i64>,
+    wraps: i64,
+    /// Freerun records met in a recording that began calendar-locked.
+    freerun_in_locked: u64,
+}
+
+impl TimeBase {
+    /// The kind `first` -- the recording's first record -- and `settings` call for.
+    ///
+    /// # Errors
+    ///
+    /// [`TimeBaseError::AnchorOnLockedClock`] or [`TimeBaseError::AnchorWithoutTickRate`].
+    pub fn resolve(first: &Timestamp, settings: &TimeSettings) -> Result<Self, TimeBaseError> {
+        let mut base = Self {
+            kind: TimeStampKind::StandardTicks,
+            year_start: 0,
+            year: 0,
+            anchor: 0,
+            first_irig: 0,
+            first_ticks: 0,
+            tick_rate_hz: 0.0,
+            previous_ticks: None,
+            wraps: 0,
+            freerun_in_locked: 0,
+        };
+        match first {
+            Timestamp::Irig(t) if !t.freerun => {
+                if settings.anchor.is_some() {
+                    return Err(TimeBaseError::AnchorOnLockedClock);
+                }
+                if let Some(year) = settings.year {
+                    base.kind = TimeStampKind::TimestampUtc;
+                    base.year = year;
+                    base.year_start = days_from_civil(i64::from(year), 1, 1) * MICROS_PER_DAY
+                        - i64::from(settings.utc_offset_minutes) * 60_000_000;
+                } else {
+                    base.kind = TimeStampKind::IrigUsOfYear;
+                }
+            }
+            Timestamp::Irig(t) => {
+                if let Some(anchor) = &settings.anchor {
+                    base.kind = TimeStampKind::TimestampAnchored;
+                    base.anchor = anchor.utc_micros();
+                    base.first_irig = since_day_one(t);
+                } else {
+                    base.kind = TimeStampKind::FreerunUs;
+                }
+            }
+            Timestamp::Standard(t) => {
+                if let Some(anchor) = &settings.anchor {
+                    let rate = settings
+                        .standard_tick_rate_hz
+                        .filter(|hz| hz.is_finite() && *hz > 0.0)
+                        .ok_or(TimeBaseError::AnchorWithoutTickRate)?;
+                    base.kind = TimeStampKind::TimestampAnchored;
+                    base.anchor = anchor.utc_micros();
+                    base.first_ticks = i64::from(t.raw_value);
+                    base.previous_ticks = Some(base.first_ticks);
+                    base.tick_rate_hz = rate;
+                } else {
+                    base.kind = TimeStampKind::StandardTicks;
+                }
+            }
+        }
+        Ok(base)
+    }
+
+    /// The kind this output holds.
+    #[must_use]
+    pub fn kind(&self) -> TimeStampKind {
+        self.kind
+    }
+
+    /// Freerun records met so far in a recording that began calendar-locked.
+    #[must_use]
+    pub fn freerun_in_locked(&self) -> u64 {
+        self.freerun_in_locked
+    }
+
+    /// Standard counter wraps counted so far.
+    #[must_use]
+    pub fn wraps(&self) -> i64 {
+        self.wraps
+    }
+
+    /// The value `TIME_STAMP` holds for a record with timestamp `ts`. Records are given in
+    /// recording order, which a Standard counter's wrap count depends on.
+    ///
+    /// # Errors
+    ///
+    /// [`TimeBaseError::Calendar`] when a calendar-locked record's day does not exist in the
+    /// year (L2-WRT-026 clause 3) or a record's format differs from the first's, and
+    /// [`TimeBaseError::OutOfRange`] when an anchored value overflows.
+    pub fn value(&mut self, ts: &Timestamp) -> Result<i64, TimeBaseError> {
+        match (self.kind, ts) {
+            (TimeStampKind::TimestampUtc, Timestamp::Irig(t)) => {
+                if t.freerun {
+                    // Its fields come from the card's oscillator, which carried on from the
+                    // locked time; they are counted, reported once, and used as they are.
+                    self.freerun_in_locked += 1;
+                } else if day_of_year_to_month_day(self.year, t.day).is_none() {
+                    return Err(TimeBaseError::Calendar(CalendarError::NoSuchDay {
+                        day: t.day,
+                        year: self.year,
+                    }));
+                }
+                Ok(self.year_start + since_day_one(t))
+            }
+            (TimeStampKind::IrigUsOfYear | TimeStampKind::FreerunUs, Timestamp::Irig(t)) => {
+                if t.freerun && self.kind == TimeStampKind::IrigUsOfYear {
+                    self.freerun_in_locked += 1;
+                }
+                Ok(since_day_one(t))
+            }
+            (TimeStampKind::TimestampAnchored, Timestamp::Irig(t)) => self
+                .anchor
+                .checked_add(since_day_one(t) - self.first_irig)
+                .ok_or(TimeBaseError::OutOfRange),
+            (TimeStampKind::StandardTicks, Timestamp::Standard(t)) => Ok(i64::from(t.raw_value)),
+            (TimeStampKind::TimestampAnchored, Timestamp::Standard(t)) => {
+                let ticks = self.unwrapped(*t) - self.first_ticks;
+                // Exact for any tick count below 2^53, far beyond a recording's length; the
+                // quotient is rounded half away from zero, as L2-DEC-017 rounds DELTA.
+                #[allow(clippy::cast_precision_loss, reason = "exact below 2^53 ticks")]
+                let micros = (ticks as f64 * 1_000_000.0 / self.tick_rate_hz).round();
+                if !micros.is_finite() || micros.abs() >= 9.0e18 {
+                    return Err(TimeBaseError::OutOfRange);
+                }
+                #[allow(clippy::cast_possible_truncation, reason = "bounded just above")]
+                let micros = micros as i64;
+                self.anchor
+                    .checked_add(micros)
+                    .ok_or(TimeBaseError::OutOfRange)
+            }
+            _ => Err(TimeBaseError::Calendar(CalendarError::NotCalendarLocked)),
+        }
+    }
+
+    /// A Standard reading with every earlier wrap added: a reading below the previous one is
+    /// taken as one wrap of the 32-bit counter.
+    fn unwrapped(&mut self, t: StandardTimestamp) -> i64 {
+        let raw = i64::from(t.raw_value);
+        if let Some(previous) = self.previous_ticks
+            && raw < previous
+        {
+            self.wraps += 1;
+        }
+        self.previous_ticks = Some(raw);
+        raw + self.wraps * COUNTER_PERIOD
+    }
+}
+
+/// An IRIG reading in microseconds since 00:00:00 on day 1; day 0, which only a freerun
+/// clock can read, is negative.
+fn since_day_one(t: &IrigTimestamp) -> i64 {
+    (i64::from(t.day) - 1) * MICROS_PER_DAY
+        + (i64::from(t.hour) * 3_600 + i64::from(t.minute) * 60 + i64::from(t.second)) * 1_000_000
+        + i64::from(t.microsecond % 1_000_000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn irig(
+        day: u16,
+        hour: u8,
+        minute: u8,
+        second: u8,
+        microsecond: u32,
+        freerun: bool,
+    ) -> Timestamp {
+        Timestamp::Irig(IrigTimestamp {
+            day,
+            hour,
+            minute,
+            second,
+            microsecond,
+            freerun,
+        })
+    }
+
+    fn standard(raw_value: u32) -> Timestamp {
+        Timestamp::Standard(StandardTimestamp {
+            raw_value,
+            upper_word: u16::try_from(raw_value >> 16).unwrap(),
+            lower_word: u16::try_from(raw_value & 0xFFFF).unwrap(),
+        })
+    }
+
+    /// The civil-day count agrees with known dates on both sides of the epoch and across
+    /// leap rules.
+    /// Requirements: L2-WRT-030
+    #[test]
+    fn days_from_civil_matches_known_dates() {
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(2000, 3, 1), 11_017);
+        assert_eq!(days_from_civil(2024, 12, 31), 20_088);
+        assert_eq!(days_from_civil(1969, 12, 31), -1);
+        assert_eq!(days_from_civil(1, 1, 1), -719_162);
+        assert_eq!(days_from_civil(9999, 12, 31), 2_932_896);
+    }
+
+    /// An anchor is the instant it names, in its own zone, to the microsecond.
+    /// Requirements: L2-WRT-030
+    #[test]
+    fn anchors_parse_to_the_instant_they_name() {
+        let utc = TimeAnchor::parse("2026-07-11T15:00:00Z").unwrap();
+        assert_eq!(
+            utc.utc_micros(),
+            (days_from_civil(2026, 7, 11) * 86_400 + 54_000) * 1_000_000
+        );
+        for same in [
+            "2026-07-11T15:00:00.000000Z",
+            "2026-07-11T15:00:00+00:00",
+            "2026-07-11T10:30:00-04:30",
+            "2026-07-12T00:00:00+09:00",
+            "2026-07-11T15:00:00z",
+        ] {
+            assert_eq!(
+                TimeAnchor::parse(same).unwrap().utc_micros(),
+                utc.utc_micros(),
+                "{same}"
+            );
+        }
+        let fine = TimeAnchor::parse("2026-07-11T15:00:00.5Z").unwrap();
+        assert_eq!(fine.utc_micros() - utc.utc_micros(), 500_000);
+        let finest = TimeAnchor::parse("2026-07-11T15:00:00.000001Z").unwrap();
+        assert_eq!(finest.utc_micros() - utc.utc_micros(), 1);
+        assert_eq!(finest.as_str(), "2026-07-11T15:00:00.000001Z");
+        assert!(TimeAnchor::parse("2024-02-29T00:00:00Z").is_ok());
+        assert!(TimeAnchor::parse("0001-01-01T00:00:00Z").is_ok());
+        assert!(TimeAnchor::parse("9999-12-31T23:59:59.999999Z").is_ok());
+    }
+
+    /// Anything else is refused with a message that quotes it.
+    /// Requirements: L2-WRT-030
+    #[test]
+    fn anchors_refuse_what_is_not_an_instant() {
+        for bad in [
+            "",
+            "2026-07-11",
+            "2026-07-11T15:00:00",
+            "2026-07-11 15:00:00Z",
+            "2026-07-11T15:00Z",
+            "2026-7-11T15:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "2026-02-29T00:00:00Z",
+            "2026-04-31T00:00:00Z",
+            "0000-01-01T00:00:00Z",
+            "2026-07-11T24:00:00Z",
+            "2026-07-11T23:60:00Z",
+            "2026-07-11T23:59:60Z",
+            "2026-07-11T15:00:00.Z",
+            "2026-07-11T15:00:00.1234567Z",
+            "2026-07-11T15:00:00+24:00",
+            "2026-07-11T15:00:00+0500",
+            "2026-07-11T15:00:00 Z",
+            "+2026-07-11T15:00:00Z",
+            "2026-07-11T15:00:00Zjunk",
+        ] {
+            let err = TimeAnchor::parse(bad).unwrap_err();
+            assert!(err.contains("Expected YYYY-MM-DD"), "{bad}: {err}");
+        }
+    }
+
+    /// The first record picks the kind; the anchor is refused where the clock is real, and
+    /// for a Standard counter whose rate is unknown.
+    /// Requirements: L2-WRT-030
+    #[test]
+    fn the_first_record_picks_the_kind() {
+        let anchor = Some(TimeAnchor::parse("2026-07-11T15:00:00Z").unwrap());
+        let year = TimeSettings {
+            year: Some(2026),
+            ..TimeSettings::default()
+        };
+        let anchored = TimeSettings {
+            anchor: anchor.clone(),
+            ..TimeSettings::default()
+        };
+        let locked = irig(192, 15, 0, 0, 0, false);
+        let freerun = irig(3, 1, 0, 0, 0, true);
+        let kind = |ts: &Timestamp, s: &TimeSettings| TimeBase::resolve(ts, s).map(|b| b.kind());
+        assert_eq!(kind(&locked, &year), Ok(TimeStampKind::TimestampUtc));
+        assert_eq!(
+            kind(&locked, &TimeSettings::default()),
+            Ok(TimeStampKind::IrigUsOfYear)
+        );
+        assert_eq!(
+            kind(&locked, &anchored),
+            Err(TimeBaseError::AnchorOnLockedClock)
+        );
+        assert_eq!(
+            kind(&freerun, &anchored),
+            Ok(TimeStampKind::TimestampAnchored)
+        );
+        assert_eq!(kind(&freerun, &year), Ok(TimeStampKind::FreerunUs));
+        assert_eq!(kind(&standard(5), &year), Ok(TimeStampKind::StandardTicks));
+        assert_eq!(
+            kind(&standard(5), &anchored),
+            Err(TimeBaseError::AnchorWithoutTickRate)
+        );
+        let with_rate = TimeSettings {
+            standard_tick_rate_hz: Some(1e6),
+            ..anchored
+        };
+        assert_eq!(
+            kind(&standard(5), &with_rate),
+            Ok(TimeStampKind::TimestampAnchored)
+        );
+    }
+
+    /// `timestamp-utc` is the instant: the year's January 1st, the day and time, less the
+    /// zone the clock was in; a day the year does not have is refused.
+    /// Requirements: L2-WRT-030, L2-WRT-026
+    #[test]
+    fn timestamp_utc_is_the_instant() {
+        let settings = |offset| TimeSettings {
+            year: Some(2026),
+            utc_offset_minutes: offset,
+            ..TimeSettings::default()
+        };
+        let ts = irig(192, 15, 54, 50, 456_225, false);
+        let mut base = TimeBase::resolve(&ts, &settings(0)).unwrap();
+        let expected = TimeAnchor::parse("2026-07-11T15:54:50.456225Z")
+            .unwrap()
+            .utc_micros();
+        assert_eq!(base.value(&ts), Ok(expected));
+        let mut east = TimeBase::resolve(&ts, &settings(120)).unwrap();
+        assert_eq!(east.value(&ts), Ok(expected - 7_200_000_000));
+        assert_eq!(
+            base.value(&irig(366, 0, 0, 0, 0, false)),
+            Err(TimeBaseError::Calendar(CalendarError::NoSuchDay {
+                day: 366,
+                year: 2026
+            }))
+        );
+        // A freerun record in a locked recording keeps its clock's reading, and is counted.
+        assert_eq!(
+            base.value(&irig(192, 15, 54, 51, 456_225, true)),
+            Ok(expected + 1_000_000)
+        );
+        assert_eq!(base.freerun_in_locked(), 1);
+    }
+
+    /// The counting kinds are exact integers from day 1, or the raw counter.
+    /// Requirements: L2-WRT-030
+    #[test]
+    fn counting_kinds_count_exactly() {
+        let ts = irig(2, 0, 0, 1, 7, false);
+        let mut base = TimeBase::resolve(&ts, &TimeSettings::default()).unwrap();
+        assert_eq!(base.value(&ts), Ok(86_400_000_000 + 1_000_007));
+        assert_eq!(base.value(&irig(1, 0, 0, 0, 0, false)), Ok(0));
+        let free = irig(0, 23, 0, 0, 0, true);
+        let mut base = TimeBase::resolve(&free, &TimeSettings::default()).unwrap();
+        assert_eq!(base.value(&free), Ok(-3_600_000_000));
+        let mut base = TimeBase::resolve(&standard(7), &TimeSettings::default()).unwrap();
+        assert_eq!(base.value(&standard(u32::MAX)), Ok(i64::from(u32::MAX)));
+        assert_eq!(base.wraps(), 0, "the raw kind does not unwrap");
+    }
+
+    /// An anchored file places the first record at the anchor and each other at its distance
+    /// on the card's clock; a Standard counter's wrap is counted.
+    /// Requirements: L2-WRT-030
+    #[test]
+    fn anchored_values_are_the_anchor_plus_the_clock() {
+        let anchor = TimeAnchor::parse("2026-07-11T15:00:00Z").unwrap();
+        let at = anchor.utc_micros();
+        let first = irig(5, 23, 59, 59, 999_999, true);
+        let settings = TimeSettings {
+            anchor: Some(anchor),
+            ..TimeSettings::default()
+        };
+        let mut base = TimeBase::resolve(&first, &settings).unwrap();
+        assert_eq!(base.value(&first), Ok(at));
+        assert_eq!(base.value(&irig(6, 0, 0, 0, 0, true)), Ok(at + 1));
+        // The clock gaining lock jumps, and the value jumps with it.
+        assert!(base.value(&irig(192, 15, 0, 0, 0, false)).unwrap() > at + 86_400_000_000);
+
+        let standard_settings = TimeSettings {
+            standard_tick_rate_hz: Some(10_000_000.0),
+            ..settings
+        };
+        let mut base = TimeBase::resolve(&standard(u32::MAX - 9), &standard_settings).unwrap();
+        assert_eq!(base.value(&standard(u32::MAX - 9)), Ok(at));
+        assert_eq!(base.value(&standard(u32::MAX)), Ok(at + 1));
+        assert_eq!(
+            base.value(&standard(10)),
+            Ok(at + 2),
+            "past the wrap: 20 ticks at 10 MHz"
+        );
+        assert_eq!(base.wraps(), 1);
+    }
+}

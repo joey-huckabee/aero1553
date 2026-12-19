@@ -1764,6 +1764,44 @@
       "config": "configs/invalid-utc-offset.toml"
     },
     {
+      "name": "time-anchor-invalid-cli",
+      "input": "inputs/merge-freerun.hex",
+      "expected_exit": 4,
+      "args": [
+        "--time-anchor",
+        "2026-02-29T00:00:00Z"
+      ]
+    },
+    {
+      "name": "time-anchor-invalid-config",
+      "input": "inputs/merge-freerun.hex",
+      "expected_exit": 5,
+      "config": "configs/invalid-time-anchor.toml"
+    },
+    {
+      "name": "time-anchor-on-a-merge",
+      "inputs": [
+        "inputs/merge-a.hex",
+        "inputs/merge-b.hex"
+      ],
+      "args": [
+        "--time-anchor",
+        "2026-07-11T15:00:00Z"
+      ],
+      "expected_exit": 4
+    },
+    {
+      "name": "time-anchor-on-a-calendar-locked-recording",
+      "input": "inputs/basic-multi-record.hex",
+      "expected_exit": 2,
+      "args": [
+        "--format",
+        "parquet",
+        "--time-anchor",
+        "2026-07-11T15:00:00Z"
+      ]
+    },
+    {
       "name": "mux-value-on-a-file",
       "input": "inputs/basic-multi-record.hex",
       "input_names": [
