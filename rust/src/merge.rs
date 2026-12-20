@@ -549,7 +549,7 @@ impl<'a> MergedRecordIter<'a> {
                     next_seq[idx] = 1;
                 }
                 Some(Err(e)) => {
-                    if allow_partial {
+                    if allow_partial && partial_at_priming(&e) {
                         log_warn!(
                             "merge: input #{} ({}) could not be read; truncating it \
                              from the merge (--allow-partial): {}",
@@ -772,6 +772,17 @@ impl<'a> MergedRecordIter<'a> {
             None => {} // file exhausted
         }
     }
+}
+
+/// Whether `--allow-partial` may leave out an input whose FIRST record failed
+/// (L2-MRG-004). An input-level failure -- unreadable, empty, not a recording,
+/// a sync loss -- qualifies. A strict record failure does not: past the first
+/// record it fails the batch (only `UnrecoverableSyncLoss` is truncated
+/// there), and a single-file decode never turns one into a `.partial`, so
+/// leaving the input out here made the verdict depend on whether the bad
+/// record came first.
+fn partial_at_priming(e: &MieError) -> bool {
+    !e.is_record_error() || e.kind() == crate::error::MieErrorKind::UnrecoverableSyncLoss
 }
 
 impl Iterator for MergedRecordIter<'_> {

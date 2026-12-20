@@ -399,6 +399,54 @@ fn merge_allow_partial_priming_writes_dot_partial() {
 
 /// Requirements: L2-MRG-004
 ///
+/// Under `--strict --allow-partial`, a strict record failure in one merge input
+/// fails the batch wherever the bad record sits. `--allow-partial` covers an
+/// input that cannot be read or is not a recording, and a sync loss -- not a
+/// record strict mode rejects. When the bad record came first, the input used
+/// to be left out at priming and the run exited 0 with a `.partial`; second,
+/// the same record failed the run with exit 1.
+#[test]
+fn merge_strict_record_failure_fails_wherever_it_sits() {
+    let mut bad_record = errored_record();
+    bad_record[14..16].copy_from_slice(&0x0199u16.to_le_bytes()); // no such DDC code
+    for first in [true, false] {
+        let tmp = TempDir::new();
+        let mut good = one_valid_record();
+        good.extend(one_valid_record());
+        let g = tmp.write("good.mie", &good);
+        let mut bad = if first {
+            bad_record.clone()
+        } else {
+            one_valid_record()
+        };
+        bad.extend(if first {
+            one_valid_record()
+        } else {
+            bad_record.clone()
+        });
+        let b = tmp.write("bad.mie", &bad);
+        let output = tmp.path().join("merged.csv");
+
+        let out = run([
+            std::ffi::OsStr::new("decode"),
+            g.as_os_str(),
+            b.as_os_str(),
+            std::ffi::OsStr::new("-o"),
+            output.as_os_str(),
+            std::ffi::OsStr::new("--strict"),
+            std::ffi::OsStr::new("--allow-partial"),
+        ]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(exit_code(&out), 1, "bad record first={first}: {stderr}");
+        assert!(stderr.contains("0x0199"), "first={first}: {stderr}");
+        let partial = PathBuf::from(format!("{}.partial", output.display()));
+        assert!(!partial.exists(), "first={first}: no .partial");
+        assert!(!output.exists(), "first={first}: no output");
+    }
+}
+
+/// Requirements: L2-MRG-004
+///
 /// A merge where one input fails at *open* (an empty 0-byte file) under
 /// `--allow-partial` likewise writes a `.partial` and exits 0 — the per-file
 /// failure is tolerated whether it occurs at open, priming, or mid-file.
