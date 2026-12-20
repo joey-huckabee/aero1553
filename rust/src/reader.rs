@@ -695,6 +695,10 @@ impl MieFileReader {
                 resolved_format = fmt;
                 err
             }
+            // The start-up read failed: what arrived before the failure is not
+            // the recording, so it is neither diagnosed nor taken for an empty
+            // one (which would end the iteration cleanly and drop the error).
+            None if open_error.is_some() => None,
             None => {
                 let (early, err) = self.diagnose_no_records(data, win_len, format_hint);
                 early_done = early;
@@ -2741,6 +2745,44 @@ mod tests {
             self.pos += n;
             Ok(n)
         }
+    }
+
+    /// A stream that hands out `data`, then fails.
+    struct FailingStream {
+        data: Vec<u8>,
+        pos: usize,
+    }
+
+    impl Read for FailingStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos == self.data.len() {
+                return Err(std::io::Error::other("device read failed"));
+            }
+            let n = buf.len().min(self.data.len() - self.pos);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    /// A read that fails after the bytes of an empty recording's terminator
+    /// is a read failure, not an empty recording: the error is yielded, and
+    /// the reader does not report the recording empty. It once set the
+    /// empty-recording state first, which ended the iteration cleanly and
+    /// never delivered the error -- exit 0 and header-only output.
+    /// Requirements: L2-RDR-005, L1-EXIT-010
+    #[test]
+    fn a_failed_start_up_read_is_not_an_empty_recording() {
+        let stream = Box::new(FailingStream {
+            data: vec![0x00, 0x00],
+            pos: 0,
+        });
+        let reader = MieFileReader::from_stream(stream, &ReaderOptions::default()).unwrap();
+        let items: Vec<_> = reader.iter().collect();
+        assert_eq!(items.len(), 1, "{items:?}");
+        let err = items[0].as_ref().unwrap_err();
+        assert_eq!(err.kind(), crate::error::MieErrorKind::FileIo, "{err}");
+        assert!(!reader.empty_recording());
     }
 
     fn choppy(data: &[u8]) -> Box<dyn Read + Send + Sync> {
