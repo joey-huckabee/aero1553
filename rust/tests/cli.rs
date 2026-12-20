@@ -3248,3 +3248,62 @@ fn time_anchor_is_refused_where_it_cannot_apply() {
     let out = decode(&standard_rec, &rate);
     assert_eq!(exit_code(&out), 0, "{}", stderr(&out));
 }
+
+/// Run `args` with standard output connected to `stdout`.
+fn run_with_stdout(args: &[&std::ffi::OsStr], stdout: impl Into<std::process::Stdio>) -> Output {
+    Command::new(BIN)
+        .args(args)
+        .stdout(stdout)
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .expect("failed to spawn aero1553 binary")
+}
+
+/// Every command that writes to standard output treats a closed pipe as a
+/// clean end (L2-WRT-018): `count | true`, `--help | head -1`. `count`,
+/// `--help` and `--version` once used `println!`, which panics (exit 101)
+/// when the write fails.
+/// Requirements: L2-WRT-018
+#[test]
+fn stdout_closed_pipe_is_a_clean_exit_for_count_help_and_version() {
+    let tmp = TempDir::new();
+    let input = tmp.write("one.mie", &one_valid_record());
+    let os = std::ffi::OsStr::new;
+    let cases: [&[&std::ffi::OsStr]; 4] = [
+        &[os("count"), input.as_os_str()],
+        &[os("--help")],
+        &[os("--version")],
+        &[os("decode"), os("--help")],
+    ];
+    for args in cases {
+        let (reader, writer) = std::io::pipe().expect("create a pipe");
+        drop(reader);
+        let out = run_with_stdout(args, writer);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(exit_code(&out), 0, "{args:?} into a closed pipe: {stderr}");
+        assert!(!stderr.contains("panicked"), "{args:?} panicked: {stderr}");
+    }
+}
+
+/// Any other failure to write standard output is a runtime error (exit 1),
+/// reported, not a panic.
+/// Requirements: L2-WRT-018
+#[cfg(target_os = "linux")]
+#[test]
+fn stdout_write_failure_is_a_runtime_error_for_count_and_help() {
+    let tmp = TempDir::new();
+    let input = tmp.write("one.mie", &one_valid_record());
+    let os = std::ffi::OsStr::new;
+    let cases: [&[&std::ffi::OsStr]; 2] = [&[os("count"), input.as_os_str()], &[os("--help")]];
+    for args in cases {
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .expect("open /dev/full");
+        let out = run_with_stdout(args, full);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(exit_code(&out), 1, "{args:?} into /dev/full: {stderr}");
+        assert!(stderr.contains("Error:"), "{args:?}: {stderr}");
+        assert!(!stderr.contains("panicked"), "{args:?} panicked: {stderr}");
+    }
+}
