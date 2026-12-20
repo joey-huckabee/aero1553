@@ -273,6 +273,34 @@ def test_datetime_is_the_instant_the_iso_rendering_names(tmp_path: Path, offset:
 
 
 @pytest.mark.requirement("L3-PY-020")
+@pytest.mark.parametrize(
+    ("year", "stamp", "offset", "local"),
+    [
+        (1, IrigTimestamp(1, 0, 0, 0, 0, False), 60, (1, 1, 1, 0, 0, 0, 0)),
+        (
+            9999,
+            IrigTimestamp(365, 23, 59, 59, 999_999, False),
+            -60,
+            (9999, 12, 31, 23, 59, 59, 999_999),
+        ),
+    ],
+)
+def test_datetime_at_the_ends_of_the_calendar(
+    year: int, stamp: IrigTimestamp, offset: int, local: tuple[int, ...]
+) -> None:
+    """A record on the first or last day of the calendar, at an offset that puts its UTC
+    instant just outside Python's years 1 to 9999, is still its own local time. The
+    datetime was once made in UTC first, which raised OverflowError."""
+    msg = _message(stamp)
+    value = msg.to_dict(year=year, utc_offset_minutes=offset)["datetime"]
+    zone = dt.timezone(dt.timedelta(minutes=offset))
+    assert value == dt.datetime(*local, tzinfo=zone)
+    assert value.utcoffset() == dt.timedelta(minutes=offset)
+    col = columns([msg], fields=["datetime"], year=year, utc_offset_minutes=offset)
+    assert col["datetime"].tolist() == [_sentinel("datetime", value)]
+
+
+@pytest.mark.requirement("L3-PY-020")
 @pytest.mark.requirement("L2-WRT-026")
 def test_records_with_no_date_are_nat_not_a_refusal() -> None:
     """Freerun, Standard, and day 366 of a common year have no date; the

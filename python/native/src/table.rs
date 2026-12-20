@@ -368,15 +368,20 @@ static DATETIME_FROM_US: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
 /// A timezone-aware `datetime` for `us` microseconds since the epoch, shown
 /// in the recorder's zone.
+///
+/// The local time is built directly and the zone attached to it, rather than
+/// converting a UTC `datetime`: at the calendar's ends the UTC instant can
+/// fall outside Python's years 1 to 9999 while the local time -- the record's
+/// own fields -- does not (0001-01-01T00:00+01:00 is 0000-12-31T23:00Z).
 fn py_datetime<'py>(py: Python<'py>, us: i64, offset_minutes: i16) -> PyResult<Bound<'py, PyAny>> {
     let convert = DATETIME_FROM_US.get_or_try_init(py, || -> PyResult<Py<PyAny>> {
         let ns = PyDict::new(py);
         py.run(
             c"import datetime as _d\n\
-_EPOCH = _d.datetime(1970, 1, 1, tzinfo=_d.timezone.utc)\n\
+_EPOCH = _d.datetime(1970, 1, 1)\n\
 def convert(us, offset_minutes):\n    \
-return (_EPOCH + _d.timedelta(microseconds=us)).astimezone(\n        \
-_d.timezone(_d.timedelta(minutes=offset_minutes)))\n",
+local = _EPOCH + _d.timedelta(microseconds=us, minutes=offset_minutes)\n    \
+return local.replace(tzinfo=_d.timezone(_d.timedelta(minutes=offset_minutes)))\n",
             Some(&ns),
             None,
         )?;
