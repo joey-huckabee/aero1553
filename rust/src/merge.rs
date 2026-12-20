@@ -155,6 +155,34 @@ fn directory_has_wildcard(directory: &str) -> bool {
 /// [`io::Error`] from enumerating the directory. A pattern matching nothing is
 /// **not** an error — it yields an empty list, which is what lets the CLI report
 /// "matched no files" distinctly from "could not read the directory".
+/// Split a `--glob` pattern at its last separator into the directory to read
+/// and the filename pattern (L2-MRG-001 clause 1).
+///
+/// The separator is dropped from the directory -- `dir/*.mie` reads `dir` --
+/// except where it is part of the root: `/*.mie` reads `/`, and on Windows
+/// `C:\*.mie` reads `C:\`. Dropped there, `C:\` would become `C:`, which
+/// Windows reads as the current directory on drive C, not its root.
+fn split_glob(pattern: &str) -> (PathBuf, &str) {
+    let Some(i) = pattern.rfind(std::path::is_separator) else {
+        return (PathBuf::from("."), pattern);
+    };
+    // `rfind` found a separator, which is a single ASCII byte, so `i + 1` is
+    // a character boundary.
+    let with_separator = &pattern[..=i];
+    let is_root = std::path::Path::new(with_separator).components().all(|c| {
+        matches!(
+            c,
+            std::path::Component::Prefix(_) | std::path::Component::RootDir
+        )
+    });
+    let dir = if is_root {
+        with_separator
+    } else {
+        &pattern[..i]
+    };
+    (PathBuf::from(dir), &pattern[i + 1..])
+}
+
 pub fn expand_glob(pattern: &str) -> io::Result<Vec<PathBuf>> {
     // A textual split at the LAST separator, with the platform deciding what a
     // separator is (L2-MRG-001 clause 1). This used `Path::file_name` and
@@ -162,12 +190,7 @@ pub fn expand_glob(pattern: &str) -> io::Result<Vec<PathBuf>> {
     // trailing `/.`, so `dir/*.mie/` expanded as `dir/*.mie` here while C++
     // read a directory named `*.mie` with an empty filename pattern -- as the
     // grammar says. A pattern ending in a separator matches nothing.
-    let (dir, name_pat) = match pattern.rfind(std::path::is_separator) {
-        None => (PathBuf::from("."), pattern),
-        // Rooted at the separator itself, e.g. `/recordings*.mie`.
-        Some(0) => (PathBuf::from(&pattern[..1]), &pattern[1..]),
-        Some(i) => (PathBuf::from(&pattern[..i]), &pattern[i + 1..]),
-    };
+    let (dir, name_pat) = split_glob(pattern);
     // Wildcards apply to the filename only (L2-MRG-001 clause 2). Read
     // literally, `captures/**` is a directory named `**`, and the failure to
     // open it reported "No such file or directory" -- a missing folder, when
@@ -941,6 +964,38 @@ mod tests {
         d.file("odd\\name.mie");
         d.file("plain.mie");
         assert_eq!(d.names("odd\\name*.mie"), vec!["odd\\name.mie".to_string()]);
+    }
+
+    /// The directory keeps its separator only where the separator is part of
+    /// the root. On Windows `C:\*.mie` once read `C:` -- the current
+    /// directory on drive C -- instead of the root of C.
+    /// Requirements: L2-MRG-001
+    #[test]
+    fn split_glob_keeps_a_root_separator() {
+        let split = |p| {
+            let (dir, name) = split_glob(p);
+            (dir.to_string_lossy().into_owned(), name)
+        };
+        assert_eq!(split("*.mie"), (".".into(), "*.mie"));
+        assert_eq!(split("dir/*.mie"), ("dir".into(), "*.mie"));
+        assert_eq!(split("a/b/c*.mie"), ("a/b".into(), "c*.mie"));
+        #[cfg(unix)]
+        {
+            assert_eq!(split("/*.mie"), ("/".into(), "*.mie"));
+            assert_eq!(split("C:\\*.mie"), (".".into(), "C:\\*.mie"));
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(split("C:\\*.mie"), ("C:\\".into(), "*.mie"));
+            assert_eq!(split("C:/*.mie"), ("C:/".into(), "*.mie"));
+            assert_eq!(split("\\\\?\\C:\\*.mie"), ("\\\\?\\C:\\".into(), "*.mie"));
+            assert_eq!(
+                split("\\\\srv\\share\\*.mie"),
+                ("\\\\srv\\share\\".into(), "*.mie")
+            );
+            assert_eq!(split("C:\\data\\*.mie"), ("C:\\data".into(), "*.mie"));
+            assert_eq!(split("\\*.mie"), ("\\".into(), "*.mie"));
+        }
     }
 
     /// The split is textual: a pattern ending in a separator names a directory
