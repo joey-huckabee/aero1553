@@ -14,7 +14,6 @@
 //! before errors, `.partial` under `--allow-partial`, refused under `--no-clobber` -- through
 //! the same [`AtomicCsvFile`] and commit helpers.
 
-use std::cell::Cell;
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::path::Path;
@@ -30,7 +29,7 @@ use super::{
     partial_or_fail, preflight_output,
 };
 use crate::error::{MieError, MieResult};
-use crate::models::{Direction, MAX_DATA_WORDS, MieMessage, Timestamp};
+use crate::models::{Direction, MAX_DATA_WORDS, MieMessage};
 use crate::timebase::{Clock, TimeStampKind};
 
 /// The Parquet file's 46 columns: the CSV's ([`output_fields`]), with `TIME_STAMP` a number
@@ -51,16 +50,28 @@ pub(crate) fn parquet_fields(timestamp: bool) -> Vec<Field> {
 /// so a filter that drops the recording's start neither changes the kind nor moves an anchor.
 fn time_value(clock: &mut Clock<'_>, msg: &MieMessage) -> MieResult<i64> {
     clock
-        .value(&msg.timestamp)
+        .value(&msg.timestamp, msg.file_offset)
         .map_err(|e| MieError::TimeStampUnavailable {
             detail: e.describe(msg.file_offset),
+        })
+}
+
+/// Resolve the kind from the recording's first record when no record was written, so the
+/// footer states it and a run whose filters dropped every record refuses the settings an
+/// unfiltered run refuses (L2-WRT-030).
+fn settle(clock: &mut Clock<'_>) -> MieResult<()> {
+    clock
+        .settle()
+        .map(drop)
+        .map_err(|(e, offset)| MieError::TimeStampUnavailable {
+            detail: e.describe(offset),
         })
 }
 
 /// The header a file of this output opens with: the `TIME_STAMP` type its kind calls for,
 /// and the footer metadata stating the kind and the settings behind it (L2-WRT-030
 /// clauses 1 and 2). Every key is always written; a setting not given is empty, and so is
-/// the kind of a file no record reached. `aero1553.parquet_profile` names the tablekit
+/// the kind of a file from a recording with no record. `aero1553.parquet_profile` names the tablekit
 /// profile that typed the columns (L2-WRT-031).
 fn header(clock: &Clock<'_>, profile: &Profile) -> Header {
     let kind = clock.kind();
@@ -613,7 +624,7 @@ pub(crate) fn write_parquet_threaded<I>(
     opts: WriteOptions,
     parquet: &ParquetSettings,
     threads: usize,
-    start: Option<&Cell<Option<Timestamp>>>,
+    start: Option<&crate::timebase::RecordingTime>,
 ) -> MieResult<WriteOutcome>
 where
     I: IntoIterator<Item = MieResult<MieMessage>>,
@@ -629,6 +640,7 @@ where
             let time = time_value(&mut clock, &m)?;
             sink.push(&m, time, &clock)
         });
+        let streamed = streamed.and_then(|()| settle(&mut clock));
         clock.report();
         let partial_info = partial_or_fail(streamed, opts.allow_partial)?;
         MieResult::Ok((sink.finish(&clock)?, partial_info))
@@ -672,7 +684,7 @@ pub(crate) fn write_parquet_split_threaded<I>(
     opts: WriteOptions,
     parquet: &ParquetSettings,
     threads: usize,
-    start: Option<&Cell<Option<Timestamp>>>,
+    start: Option<&crate::timebase::RecordingTime>,
 ) -> MieResult<WriteOutcome>
 where
     I: IntoIterator<Item = MieResult<MieMessage>>,
@@ -706,6 +718,7 @@ where
                 errors.push(&m, time, &clock)
             }
         });
+        let streamed = streamed.and_then(|()| settle(&mut clock));
         clock.report();
         let partial_info = partial_or_fail(streamed, opts.allow_partial)?;
         let error_rows = errors.written + errors.rows.len as u64;
@@ -734,7 +747,7 @@ where
 mod tests {
     use super::super::tests::{error_msg, sample_msg};
     use super::*;
-    use crate::models::{DeltaSeconds, IrigTimestamp};
+    use crate::models::{DeltaSeconds, IrigTimestamp, Timestamp};
     use crate::timebase::TimeSettings;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -914,7 +927,10 @@ mod tests {
             anchor: Some(TimeAnchor::parse("2026-07-11T15:00:00Z").unwrap()),
             ..TimeSettings::default()
         };
-        let start = Cell::new(Some(Timestamp::Irig(early)));
+        let start = crate::timebase::RecordingTime::default();
+        let mut first = m.clone();
+        first.timestamp = Timestamp::Irig(early);
+        start.note(&first);
         let mut clock = Clock::new(&anchored, Some(&start));
         let anchor = TimeAnchor::parse("2026-07-11T15:00:00Z")
             .unwrap()
@@ -922,7 +938,7 @@ mod tests {
         let gap = if t.second == 0 { 0 } else { 1_000_000 };
         assert_eq!(time_value(&mut clock, &written).unwrap(), anchor + gap);
         // An empty cell -- the caller noted nothing -- falls back to the first written.
-        let empty = Cell::new(None);
+        let empty = crate::timebase::RecordingTime::default();
         let mut clock = Clock::new(&anchored, Some(&empty));
         assert_eq!(time_value(&mut clock, &written).unwrap(), anchor);
     }

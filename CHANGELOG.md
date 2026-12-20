@@ -62,7 +62,7 @@ shared behavior) holds at any compatible version pair. See
 
 ### Fixed
 
-Seven defects found by a source review of 5.13.0, each reproduced by a test
+Ten defects found by a source review of 5.13.0, each reproduced by a test
 that fails without its fix.
 
 - **`count`, `--help` and `--version` panicked on a closed standard output**
@@ -94,6 +94,20 @@ that fails without its fix.
   (`L3-PY-020`). A record on 1 January of year 1 at a positive UTC offset, or
   on 31 December 9999 at a negative one, has a UTC instant outside Python's
   `datetime` range. The value is now built in local time and given its zone.
+- **A filter changed an anchored Standard recording's times** (`L2-WRT-030`).
+  The counter's wraps were counted over the records written, so a filter
+  that dropped the records around a wrap put every later record 2^32 ticks
+  (71 minutes at 1 MHz) early, in the Parquet `TIME_STAMP` and the CSV's
+  `iso` / `dom` alike. Wraps are now counted over every record read, before
+  the filters, and the WARN counts the recording's wraps.
+- **A decode whose filters dropped every record skipped the time checks**
+  (`L2-WRT-030`). An anchor on a calendar-locked recording, an anchor on a
+  Standard recording without a tick rate, or a calendar rendering of a clock
+  it cannot place exited 0 with an empty output, and the Parquet footer's
+  `aero1553.time_stamp` was empty. The kind is now settled from the
+  recording's first record even when no row is written: the decode exits 2
+  as an unfiltered one does, and an empty file states its kind and types
+  `TIME_STAMP` to match.
 - **Python output to a text stream could lose or garble text** (`L3-PY-023`).
   `write_csv` and the hex dumps, given a stream with no binary layer, ignored
   the count its `write()` returned, so a stream that takes part of a write

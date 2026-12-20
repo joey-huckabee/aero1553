@@ -2024,14 +2024,19 @@ fn execute_decode_or_merge(
     // L2-WRT-027: an unset count takes the host-derived default.
     let threads = cfg.threads.unwrap_or_else(crate::writer::default_threads);
     let readers = &opened.readers;
-    // L2-WRT-030: the recording's first timestamp, noted before any filter can drop it,
-    // so a Parquet TIME_STAMP's kind and anchor come from the record that started it.
-    let start = std::cell::Cell::new(None);
+    // L2-WRT-030: the recording's time, noted before any filter can drop a record, so a
+    // typed TIME_STAMP's kind and anchor come from the record that started it and a
+    // Standard counter's wraps are counted over every record; `pass` carries the wraps to
+    // the records the filters keep, ahead of the reorder stage.
+    let start = crate::timebase::RecordingTime::default();
     let note_start = |m: &crate::error::MieResult<crate::models::MieMessage>| {
-        if start.get().is_none()
-            && let Ok(m) = m
-        {
-            start.set(Some(m.timestamp));
+        if let Ok(m) = m {
+            start.note(m);
+        }
+    };
+    let pass = |m: &crate::error::MieResult<crate::models::MieMessage>| {
+        if let Ok(m) = m {
+            start.pass(m);
         }
     };
     if !merge_requested {
@@ -2041,6 +2046,7 @@ fn execute_decode_or_merge(
             .iter()
             .inspect(note_start)
             .filter_messages(cfg.filters.clone())
+            .inspect(pass)
             .order_rows(cfg.max_sort_group);
         return Ok(write_messages(
             messages,
@@ -2077,6 +2083,7 @@ fn execute_decode_or_merge(
                 merged
                     .inspect(note_start)
                     .filter_messages(cfg.filters.clone())
+                    .inspect(pass)
                     .order_rows(cfg.max_sort_group),
                 output,
                 cfg,
@@ -2375,7 +2382,7 @@ fn write_messages<I>(
     cfg: &DecoderConfig,
     write_opts: WriteOptions,
     threads: usize,
-    start: Option<&std::cell::Cell<Option<crate::models::Timestamp>>>,
+    start: Option<&crate::timebase::RecordingTime>,
 ) -> crate::error::MieResult<crate::writer::WriteOutcome>
 where
     I: Iterator<Item = crate::error::MieResult<crate::models::MieMessage>>,
