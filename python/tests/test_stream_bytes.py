@@ -13,6 +13,7 @@ stdout never shows the bug.
 
 from __future__ import annotations
 
+import importlib.util
 import io
 from collections.abc import Callable
 from pathlib import Path
@@ -20,9 +21,12 @@ from pathlib import Path
 import pytest
 
 from aero1553.dump import hex_dump_raw, hex_dump_records
+from aero1553.exceptions import MieWriterError
 from aero1553.reader import MieFileReader
 from aero1553.writer import write_csv
 from tests.conftest import conformance_input
+
+_GOLDEN = Path(__file__).resolve().parents[2] / "tests" / "golden" / "golden.py"
 
 
 @pytest.fixture
@@ -168,3 +172,66 @@ def test_a_broken_binary_layer_propagates_from_a_dump(recording: Path) -> None:
     stream = io.TextIOWrapper(Closed(), encoding="utf-8")  # type: ignore[type-var]
     with pytest.raises(BrokenPipeError):
         hex_dump_records(recording, stream=stream)
+
+
+class _Trickle:
+    """A text-only stream that takes at most `per_call` characters a call and
+    says so, as `TextIOBase.write` may."""
+
+    def __init__(self, per_call: int) -> None:
+        self.per_call = per_call
+        self.parts: list[str] = []
+
+    def write(self, text: str) -> int:
+        taken = text[: self.per_call]
+        self.parts.append(taken)
+        return len(taken)
+
+    def getvalue(self) -> str:
+        return "".join(self.parts)
+
+
+@pytest.fixture
+def golden_recording(tmp_path: Path) -> Path:
+    spec = importlib.util.spec_from_file_location("golden_stream_bytes", _GOLDEN)
+    assert spec is not None and spec.loader is not None
+    golden = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(golden)
+    written: Path = golden.write("a-small", tmp_path)
+    return written
+
+
+@pytest.mark.requirement("L3-PY-023")
+@pytest.mark.parametrize("name", sorted(WRITERS))
+def test_a_stream_that_takes_part_of_a_write_is_given_the_rest(recording: Path, name: str) -> None:
+    """A stream whose write() takes seven characters gets every one of them, in order."""
+    write = WRITERS[name](recording)
+    stream = _Trickle(7)
+    write(stream)
+    assert stream.getvalue().encode("utf-8") == _reference(write)
+    assert max(len(p) for p in stream.parts) == 7
+
+
+@pytest.mark.requirement("L3-PY-023")
+def test_a_character_is_never_cut_at_a_chunk_boundary(
+    golden_recording: Path, tmp_path: Path
+) -> None:
+    """A MUX of two-byte characters over more than one 64 KiB hand-over reaches a text
+    stream whole: the reference is the file writer's bytes, which no text layer touches."""
+    mux = "\u00f1" * 21
+    out = tmp_path / "out.csv"
+    write_csv(MieFileReader(golden_recording, mux_value=mux), out)
+    expected = out.read_bytes()
+    assert len(expected) > 2 * 64 * 1024
+    for stream in (io.StringIO(), _Trickle(1000)):
+        write_csv(MieFileReader(golden_recording, mux_value=mux), stream)
+        got = stream.getvalue()
+        assert "\ufffd" not in got
+        assert got.encode("utf-8") == expected
+
+
+@pytest.mark.requirement("L3-PY-023")
+@pytest.mark.parametrize("name", sorted(WRITERS))
+def test_a_stream_that_takes_nothing_is_an_error_not_a_hang(recording: Path, name: str) -> None:
+    with pytest.raises((OSError, MieWriterError), match="accepted no characters"):
+        WRITERS[name](recording)(_Trickle(0))

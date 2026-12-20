@@ -94,6 +94,13 @@ that fails without its fix.
   (`L3-PY-020`). A record on 1 January of year 1 at a positive UTC offset, or
   on 31 December 9999 at a negative one, has a UTC instant outside Python's
   `datetime` range. The value is now built in local time and given its zone.
+- **Python output to a text stream could lose or garble text** (`L3-PY-023`).
+  `write_csv` and the hex dumps, given a stream with no binary layer, ignored
+  the count its `write()` returned, so a stream that takes part of a write
+  lost the rest; and they cut the text at 64 KiB byte boundaries, so a
+  non-ASCII `MUX` character straddling one reached the stream as two U+FFFD.
+  Whole characters are now handed over, the rest of a short write is offered
+  again, and a stream that takes nothing raises `OSError` instead of looping.
 
 ## [5.13.0] — 2026-12-20
 

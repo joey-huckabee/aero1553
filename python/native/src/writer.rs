@@ -125,18 +125,31 @@ impl PyTextSink {
         }
     }
 
-    fn hand_over(&mut self) -> io::Result<()> {
+    /// Hand the buffer to the stream. `last` is the flush at the end: until
+    /// then a text target is given only whole UTF-8 characters, and the bytes
+    /// of one a chunk boundary cut are kept for the next hand-over.
+    fn hand_over(&mut self, last: bool) -> io::Result<()> {
         if self.buf.is_empty() {
             return Ok(());
         }
         Python::attach(|py| {
-            let sent = self.send(py);
-            self.buf.clear();
-            sent.map_err(|err| self.classify(py, err))
+            let sent = self.send(py, last);
+            match sent {
+                Ok(n) => {
+                    self.buf.drain(..n);
+                    Ok(())
+                }
+                Err(err) => {
+                    self.buf.clear();
+                    Err(self.classify(py, err))
+                }
+            }
         })
     }
 
-    fn send(&mut self, py: Python<'_>) -> PyResult<()> {
+    /// Send the buffer, or for a text target its whole characters, and return
+    /// how many of its bytes were sent.
+    fn send(&mut self, py: Python<'_>, last: bool) -> PyResult<usize> {
         if matches!(self.target, Target::Unresolved) {
             self.target = match binary_layer(py, self.stream.bind(py))? {
                 Some(buffer) => Target::Binary(buffer.unbind()),
@@ -146,10 +159,16 @@ impl PyTextSink {
         let Target::Binary(buffer) = &self.target else {
             // The CSV is ASCII by construction (L2-CLI-014) apart from a MUX
             // value taken from a file name, which is valid UTF-8 because it
-            // came from a Rust `str`; lossy decoding cannot trigger.
-            let text = String::from_utf8_lossy(&self.buf);
-            self.stream.bind(py).call_method1("write", (text,))?;
-            return Ok(());
+            // came from a Rust `str` -- but a chunk boundary can fall inside
+            // one of its characters, whose bytes wait for the next hand-over.
+            let whole = match std::str::from_utf8(&self.buf) {
+                Ok(_) => self.buf.len(),
+                Err(e) if e.error_len().is_none() && !last => e.valid_up_to(),
+                Err(_) => self.buf.len(),
+            };
+            let text = String::from_utf8_lossy(&self.buf[..whole]).into_owned();
+            write_text(self.stream.bind(py), &text)?;
+            return Ok(whole);
         };
         // A raw layer (`python -u`'s stdout) may take only part of a write.
         let buffer = buffer.bind(py);
@@ -163,7 +182,7 @@ impl PyTextSink {
                 _ => return Err(PyOSError::new_err("the output stream accepted no bytes")),
             }
         }
-        Ok(())
+        Ok(self.buf.len())
     }
 
     /// Flush the binary layer, so that whatever the caller writes to the
@@ -207,17 +226,47 @@ impl PyTextSink {
     }
 }
 
+/// Write `text` to a text stream, all of it. `write()` returns how many
+/// characters it took: a stream that takes fewer is given the rest, and one
+/// that takes none is an error rather than a loop. A stream whose `write()`
+/// returns `None`, or anything but a count, is taken to have written it all,
+/// as such streams always were.
+fn write_text(stream: &Bound<'_, PyAny>, text: &str) -> PyResult<()> {
+    let mut rest = text;
+    while !rest.is_empty() {
+        let returned = stream.call_method1("write", (rest,))?;
+        if returned.is_none() {
+            return Ok(());
+        }
+        let Ok(taken) = returned.extract::<usize>() else {
+            return Ok(());
+        };
+        if taken == 0 {
+            return Err(PyOSError::new_err(
+                "the output stream accepted no characters",
+            ));
+        }
+        // Python counts code points, as `char_indices` does.
+        let at = rest
+            .char_indices()
+            .nth(taken)
+            .map_or(rest.len(), |(i, _)| i);
+        rest = &rest[at..];
+    }
+    Ok(())
+}
+
 impl Write for PyTextSink {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         self.buf.extend_from_slice(data);
         if self.buf.len() >= SINK_CHUNK {
-            self.hand_over()?;
+            self.hand_over(false)?;
         }
         Ok(data.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.hand_over()?;
+        self.hand_over(true)?;
         self.flush_target()
     }
 }
