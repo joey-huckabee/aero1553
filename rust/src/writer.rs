@@ -1096,21 +1096,36 @@ impl WriteOptions {
 /// freerun IRIG or Standard without an anchor -- is refused as L2-WRT-026
 /// refuses it; a day the year does not have likewise.
 fn csv_instant(clock: &mut crate::timebase::Clock<'_>, msg: &MieMessage) -> MieResult<i64> {
-    use crate::timebase::{TimeBaseError, TimeStampKind};
+    use crate::timebase::TimeBaseError;
     let calendar = |e: CalendarError| MieError::CalendarUnavailable {
         detail: describe_calendar_error(e, msg.file_offset),
     };
-    let value = clock.value(&msg.timestamp).map_err(|e| match e {
-        TimeBaseError::Calendar(c) => calendar(c),
-        other => MieError::TimeStampUnavailable {
-            detail: other.describe(msg.file_offset),
-        },
-    })?;
-    match clock.kind() {
-        Some(TimeStampKind::TimestampUtc | TimeStampKind::TimestampAnchored) => Ok(value),
-        Some(TimeStampKind::FreerunUs) => Err(calendar(CalendarError::FreerunNotAnchored)),
-        Some(TimeStampKind::StandardTicks) => Err(calendar(CalendarError::NotCalendarLocked)),
-        Some(TimeStampKind::IrigUsOfYear) | None => Err(calendar(CalendarError::MissingYear)),
+    let value = clock
+        .value(&msg.timestamp, msg.file_offset)
+        .map_err(|e| match e {
+            TimeBaseError::Calendar(c) => calendar(c),
+            other => MieError::TimeStampUnavailable {
+                detail: other.describe(msg.file_offset),
+            },
+        })?;
+    calendar_kind(clock.kind(), msg.file_offset).map(|()| value)
+}
+
+/// Whether a calendar rendering can show a clock of `kind`: freerun IRIG or Standard
+/// without an anchor cannot be placed, as L2-WRT-026 refuses it, and neither can IRIG
+/// without a year. `file_offset` is the record the refusal names.
+fn calendar_kind(kind: Option<crate::timebase::TimeStampKind>, file_offset: u64) -> MieResult<()> {
+    use crate::timebase::TimeStampKind;
+    let refuse = |e: CalendarError| {
+        Err(MieError::CalendarUnavailable {
+            detail: describe_calendar_error(e, file_offset),
+        })
+    };
+    match kind {
+        Some(TimeStampKind::TimestampUtc | TimeStampKind::TimestampAnchored) => Ok(()),
+        Some(TimeStampKind::FreerunUs) => refuse(CalendarError::FreerunNotAnchored),
+        Some(TimeStampKind::StandardTicks) => refuse(CalendarError::NotCalendarLocked),
+        Some(TimeStampKind::IrigUsOfYear) | None => refuse(CalendarError::MissingYear),
     }
 }
 
@@ -1120,7 +1135,7 @@ fn csv_instant(clock: &mut crate::timebase::Clock<'_>, msg: &MieMessage) -> MieR
 fn render_with<I, F>(
     messages: I,
     opts: &WriteOptions,
-    start: Option<&std::cell::Cell<Option<crate::models::Timestamp>>>,
+    start: Option<&crate::timebase::RecordingTime>,
     split: bool,
     threads: usize,
     sink: F,
@@ -1136,7 +1151,18 @@ where
         .format
         .needs_calendar()
         .then_some(|m: &MieMessage| csv_instant(&mut clock, m));
-    let result = render_all(messages, opts.time_render, instant, split, threads, sink);
+    let mut result = render_all(messages, opts.time_render, instant, split, threads, sink);
+    // L2-WRT-030: a run whose filters dropped every record refuses what an unfiltered
+    // run would have refused at its first record.
+    if result.is_ok() && opts.time_render.format.needs_calendar() {
+        result = match clock.settle() {
+            Ok(Some(offset)) => calendar_kind(clock.kind(), offset),
+            Ok(None) => Ok(()),
+            Err((e, offset)) => Err(MieError::TimeStampUnavailable {
+                detail: e.describe(offset),
+            }),
+        };
+    }
     clock.report();
     result
 }
@@ -1253,7 +1279,7 @@ pub(crate) fn write_csv_threaded<I>(
     output: Option<&Path>,
     opts: WriteOptions,
     threads: usize,
-    start: Option<&std::cell::Cell<Option<crate::models::Timestamp>>>,
+    start: Option<&crate::timebase::RecordingTime>,
 ) -> MieResult<WriteOutcome>
 where
     I: IntoIterator<Item = MieResult<MieMessage>>,
@@ -1323,7 +1349,7 @@ pub(crate) fn write_csv_split_threaded<I>(
     output: &Path,
     opts: WriteOptions,
     threads: usize,
-    start: Option<&std::cell::Cell<Option<crate::models::Timestamp>>>,
+    start: Option<&crate::timebase::RecordingTime>,
 ) -> MieResult<WriteOutcome>
 where
     I: IntoIterator<Item = MieResult<MieMessage>>,
@@ -1714,7 +1740,7 @@ fn split_final_dot<T: PartialEq>(name: &[T], dot: T) -> (&[T], &[T]) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::models::*;
 
@@ -1842,7 +1868,7 @@ mod tests {
         clippy::unreadable_literal,
         reason = "the fixture value is asserted verbatim as CSV text below (`,A,0.123456,`); digit separators here would break that correspondence"
     )]
-    pub(super) fn sample_msg() -> MieMessage {
+    pub(crate) fn sample_msg() -> MieMessage {
         MieMessage {
             timestamp: Timestamp::Irig(IrigTimestamp {
                 day: 10,

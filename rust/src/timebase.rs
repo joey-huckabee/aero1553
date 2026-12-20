@@ -27,6 +27,8 @@ use crate::models::{
     day_of_year_to_month_day, is_leap_year,
 };
 use crate::text::quote;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 
 /// Microseconds in a day.
 const MICROS_PER_DAY: i64 = 86_400_000_000;
@@ -369,6 +371,12 @@ impl TimeBase {
     /// year (L2-WRT-026 clause 3) or a record's format differs from the first's, and
     /// [`TimeBaseError::OutOfRange`] when an anchored value overflows.
     pub fn value(&mut self, ts: &Timestamp) -> Result<i64, TimeBaseError> {
+        self.value_with(ts, None)
+    }
+
+    /// [`Self::value`], with a Standard counter's wraps before this record given by the
+    /// caller -- counted over the whole recording -- instead of counted here.
+    fn value_with(&mut self, ts: &Timestamp, wraps: Option<i64>) -> Result<i64, TimeBaseError> {
         match (self.kind, ts) {
             (TimeStampKind::TimestampUtc, Timestamp::Irig(t)) => {
                 if t.freerun {
@@ -395,7 +403,11 @@ impl TimeBase {
                 .ok_or(TimeBaseError::OutOfRange),
             (TimeStampKind::StandardTicks, Timestamp::Standard(t)) => Ok(i64::from(t.raw_value)),
             (TimeStampKind::TimestampAnchored, Timestamp::Standard(t)) => {
-                let ticks = self.unwrapped(*t) - self.first_ticks;
+                let unwrapped = match wraps {
+                    Some(w) => i64::from(t.raw_value) + w * COUNTER_PERIOD,
+                    None => self.unwrapped(*t),
+                };
+                let ticks = unwrapped - self.first_ticks;
                 // Exact for any tick count below 2^53, far beyond a recording's length; the
                 // quotient is rounded half away from zero, as L2-DEC-017 rounds DELTA.
                 #[allow(clippy::cast_precision_loss, reason = "exact below 2^53 ticks")]
@@ -484,44 +496,148 @@ pub(crate) fn instant_text(micros: i64, offset_minutes: i16, iso: bool) -> Optio
     })
 }
 
-/// A [`TimeBase`] resolved at the first record a writer sees, from the recording's first
-/// record when the caller noted it (L2-WRT-030): so a filter that drops the recording's
-/// start neither changes the kind nor moves an anchor. Lives on the decoding thread: a
-/// Standard counter's wraps are counted in record order.
+/// The recording's own time, noted as its records are read, before any filter (L2-WRT-030):
+/// its first record, and where a Standard counter wrapped. A filter cannot then move an
+/// anchor, change the kind, or hide a wrap: the records it drops still count.
+///
+/// Three stages share it, all on the decoding thread: [`Self::note`] sees every record the
+/// reader yields; [`Self::pass`] every record the filters let through, before the
+/// canonical-order stage; and the [`Clock`] every record written. The wrap counts flow
+/// between them in two queues, each trimmed as the next stage moves past, so each holds only
+/// what lies between two stages (the reorder stage's buffer at most), never the recording.
+#[derive(Debug, Default)]
+pub(crate) struct RecordingTime {
+    /// The recording's first timestamp, and that record's offset.
+    start: Cell<Option<(Timestamp, u64)>>,
+    /// The previous Standard reading, and the wraps counted over every record read.
+    previous_ticks: Cell<Option<u32>>,
+    wraps: Cell<i64>,
+    /// `(offset, wraps from it on)` at each wrap read and not yet passed.
+    read: RefCell<VecDeque<(u64, i64)>>,
+    /// The wraps before the next record to pass.
+    passing: Cell<i64>,
+    /// `(offset, wraps)` at each record passed whose wraps differ from the record passed
+    /// before it, not yet written; `written` holds the wraps before its first entry.
+    passed: RefCell<VecDeque<(u64, i64)>>,
+    last_passed: Cell<i64>,
+    written: Cell<i64>,
+}
+
+impl RecordingTime {
+    /// A record the reader yielded, before any filter.
+    pub(crate) fn note(&self, m: &crate::models::MieMessage) {
+        if self.start.get().is_none() {
+            self.start.set(Some((m.timestamp, m.file_offset)));
+        }
+        if let Timestamp::Standard(t) = m.timestamp {
+            if self.previous_ticks.get().is_some_and(|p| t.raw_value < p) {
+                self.wraps.set(self.wraps.get() + 1);
+                self.read
+                    .borrow_mut()
+                    .push_back((m.file_offset, self.wraps.get()));
+            }
+            self.previous_ticks.set(Some(t.raw_value));
+        }
+    }
+
+    /// A record the filters let through, in recording order.
+    pub(crate) fn pass(&self, m: &crate::models::MieMessage) {
+        let mut read = self.read.borrow_mut();
+        while let Some(&(at, wraps)) = read.front()
+            && at <= m.file_offset
+        {
+            self.passing.set(wraps);
+            read.pop_front();
+        }
+        let wraps = self.passing.get();
+        if wraps != self.last_passed.get() {
+            self.last_passed.set(wraps);
+            self.passed.borrow_mut().push_back((m.file_offset, wraps));
+        }
+    }
+
+    /// The recording's first timestamp, once read.
+    pub(crate) fn start(&self) -> Option<Timestamp> {
+        self.start.get().map(|(t, _)| t)
+    }
+
+    /// The wraps before the written record at `offset`. Records are written in recording
+    /// order but for the canonical-order stage's permutation of a run of equal timestamps,
+    /// which a wrap can fall inside only if one counter value recurs across it; one such
+    /// wrap is still answered exactly, as the entry before the record is kept until a
+    /// record passes the entry after it.
+    fn wraps_at(&self, offset: u64) -> i64 {
+        let mut passed = self.passed.borrow_mut();
+        while passed.len() >= 2 && passed[1].0 <= offset {
+            if let Some((_, wraps)) = passed.pop_front() {
+                self.written.set(wraps);
+            }
+        }
+        match passed.front() {
+            Some(&(at, wraps)) if at <= offset => wraps,
+            _ => self.written.get(),
+        }
+    }
+}
+
+/// A [`TimeBase`] resolved from the recording's first record when the caller noted it
+/// ([`RecordingTime`], L2-WRT-030), or else from the first record a writer sees. Lives on
+/// the decoding thread: a Standard counter's wraps are counted in record order.
 pub(crate) struct Clock<'a> {
     settings: &'a TimeSettings,
-    /// The recording's first timestamp, set by the caller's reader before the first record
-    /// reaches the writer; `None`, or an empty cell, means the first record seen.
-    start: Option<&'a std::cell::Cell<Option<Timestamp>>>,
+    /// The recording's own time, noted by the caller before its filters; `None`, or nothing
+    /// noted yet, means the records written are the recording.
+    recording: Option<&'a RecordingTime>,
     base: Option<TimeBase>,
 }
 
 impl<'a> Clock<'a> {
-    pub(crate) fn new(
-        settings: &'a TimeSettings,
-        start: Option<&'a std::cell::Cell<Option<Timestamp>>>,
-    ) -> Self {
+    pub(crate) fn new(settings: &'a TimeSettings, recording: Option<&'a RecordingTime>) -> Self {
         Self {
             settings,
-            start,
+            recording,
             base: None,
         }
     }
 
-    /// The value of a record with timestamp `ts`, resolving the kind at the first.
+    /// The value of a record with timestamp `ts` at `file_offset`, resolving the kind at
+    /// the first.
     ///
     /// # Errors
     ///
     /// As [`TimeBase::resolve`] and [`TimeBase::value`].
-    pub(crate) fn value(&mut self, ts: &Timestamp) -> Result<i64, TimeBaseError> {
+    pub(crate) fn value(&mut self, ts: &Timestamp, file_offset: u64) -> Result<i64, TimeBaseError> {
         let base = match self.base.take() {
             Some(base) => base,
             None => {
-                let first = self.start.and_then(std::cell::Cell::get).unwrap_or(*ts);
+                let first = self.recording.and_then(RecordingTime::start).unwrap_or(*ts);
                 TimeBase::resolve(&first, self.settings)?
             }
         };
-        self.base.insert(base).value(ts)
+        let wraps = self
+            .recording
+            .filter(|r| r.start().is_some())
+            .map(|r| r.wraps_at(file_offset));
+        self.base.insert(base).value_with(ts, wraps)
+    }
+
+    /// Resolve the kind from the recording's first record if no record written has: so a
+    /// run whose filters drop every record still refuses the settings an unfiltered run
+    /// refuses, and still knows its kind (L2-WRT-030). Returns the start's offset, for a
+    /// message, when it resolved here.
+    ///
+    /// # Errors
+    ///
+    /// As [`TimeBase::resolve`], with the offset of the recording's first record.
+    pub(crate) fn settle(&mut self) -> Result<Option<u64>, (TimeBaseError, u64)> {
+        if self.base.is_some() {
+            return Ok(None);
+        }
+        let Some((first, offset)) = self.recording.and_then(|r| r.start.get()) else {
+            return Ok(None);
+        };
+        self.base = Some(TimeBase::resolve(&first, self.settings).map_err(|e| (e, offset))?);
+        Ok(Some(offset))
     }
 
     /// The settings the clock resolves with (the Parquet footer states them).
@@ -530,13 +646,14 @@ impl<'a> Clock<'a> {
         self.settings
     }
 
-    /// The kind, once a record has resolved it.
+    /// The kind, once resolved.
     pub(crate) fn kind(&self) -> Option<TimeStampKind> {
         self.base.as_ref().map(TimeBase::kind)
     }
 
     /// One WARN for each thing the values hold that the kind does not promise: freerun
-    /// records in a recording that began calendar-locked, and Standard counter wraps.
+    /// records in a recording that began calendar-locked, and Standard counter wraps -- the
+    /// recording's, when the caller noted it, filtered records included.
     pub(crate) fn report(&self) {
         let Some(base) = &self.base else { return };
         let freerun = base.freerun_in_locked();
@@ -547,7 +664,11 @@ impl<'a> Clock<'a> {
                  carried on from the locked time and may have drifted from it"
             );
         }
-        let wraps = base.wraps();
+        let wraps = match self.recording.filter(|r| r.start().is_some()) {
+            Some(r) if base.kind() == TimeStampKind::TimestampAnchored => r.wraps.get(),
+            Some(_) => 0,
+            None => base.wraps(),
+        };
         if wraps > 0 {
             crate::log_warn!(
                 "the Standard counter went backwards {wraps} time(s); each was taken as one \
@@ -740,6 +861,68 @@ mod tests {
             Ok(expected + 1_000_000)
         );
         assert_eq!(base.freerun_in_locked(), 1);
+    }
+
+    /// The wraps a written record gets are those read before it in the recording, filtered
+    /// records included; a written record before a wrap keeps the count before it even when
+    /// the reorder stage hands it over after a record past the wrap.
+    /// Requirements: L2-WRT-030
+    #[test]
+    fn recording_time_counts_wraps_before_the_filters() {
+        let at = |offset: u64, raw: u32| {
+            let mut m = crate::writer::tests::sample_msg();
+            m.file_offset = offset;
+            m.timestamp = standard(raw);
+            m
+        };
+        let recording = RecordingTime::default();
+        // Read: 100 (kept), 4294967290, 5 (wrap 1), 200 (kept), 7 (wrap 2), 9 (kept).
+        let read = [
+            at(0, 100),
+            at(10, 4_294_967_290),
+            at(20, 5),
+            at(30, 200),
+            at(40, 7),
+            at(50, 9),
+        ];
+        for m in &read {
+            recording.note(m);
+        }
+        for i in [0, 3, 5] {
+            recording.pass(&read[i]);
+        }
+        assert_eq!(recording.start(), Some(standard(100)));
+        assert_eq!(recording.wraps.get(), 2);
+        assert_eq!(recording.wraps_at(0), 0);
+        // Handed over out of order across one wrap: each keeps its own count.
+        assert_eq!(recording.wraps_at(30), 1);
+        assert_eq!(recording.wraps_at(0), 0);
+        assert_eq!(recording.wraps_at(50), 2);
+        assert_eq!(recording.passed.borrow().len(), 1, "trimmed as it goes");
+
+        let settings = TimeSettings {
+            anchor: Some(TimeAnchor::parse("2026-07-11T15:00:00Z").unwrap()),
+            standard_tick_rate_hz: Some(1_000_000.0),
+            ..TimeSettings::default()
+        };
+        let anchor = settings.anchor.as_ref().unwrap().utc_micros();
+        let recording = RecordingTime::default();
+        for m in &read {
+            recording.note(m);
+        }
+        let mut clock = Clock::new(&settings, Some(&recording));
+        recording.pass(&read[3]);
+        assert_eq!(
+            clock.value(&read[3].timestamp, 30).unwrap(),
+            anchor + 100 + COUNTER_PERIOD
+        );
+        // Nothing written: the kind still settles, from the recording's first record.
+        let mut idle = Clock::new(&settings, Some(&recording));
+        assert_eq!(idle.settle(), Ok(Some(0)));
+        assert_eq!(idle.kind(), Some(TimeStampKind::TimestampAnchored));
+        let mut unrecorded = Clock::new(&settings, None);
+        assert_eq!(unrecorded.settle(), Ok(None));
+        assert_eq!(unrecorded.kind(), None);
     }
 
     /// The counting kinds are exact integers from day 1, or the raw counter.

@@ -3404,3 +3404,165 @@ fn sql_writes_its_file_like_decode_does() {
     let left: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().collect();
     assert_eq!(left.len(), 1, "a temp file was left behind");
 }
+
+/// One valid 70-byte Standard-timestamp record: `one_valid_record`'s layout
+/// with a two-word 32-bit counter in place of the three IRIG words, as the
+/// conformance suite's `standard-timestamps.hex` has it, and `rt` patched in.
+fn standard_record(rt: u8, counter: u32) -> Vec<u8> {
+    let mut s = String::from("02230000000000000004000000002F0022CA2F0022CA");
+    for _ in 0..22 {
+        s.push_str("0000");
+    }
+    s.push_str("71C70078");
+    let mut rec = hex(&s);
+    let upper = u16::try_from(counter >> 16).unwrap();
+    let lower = u16::try_from(counter & 0xFFFF).unwrap();
+    let cmd: u16 = (u16::from(rt & 0x1F) << 11) | (0xB << 5) | 0x1E; // SA 11, 30 data words
+    rec[2..4].copy_from_slice(&upper.to_le_bytes());
+    rec[4..6].copy_from_slice(&lower.to_le_bytes());
+    rec[6..8].copy_from_slice(&cmd.to_le_bytes());
+    rec
+}
+
+/// A Standard counter's wraps are counted over the whole recording, before
+/// the filters (L2-WRT-030): a filter that drops the record where the counter
+/// wrapped does not move the records after it back 2^32 ticks. The filtered
+/// rows are the unfiltered decode's RT 1 rows, at every thread count, and the
+/// one WARN counts the recording's wrap. (The review's case: the counter wraps
+/// between two RT 2 records, and only RT 1 is kept.)
+/// Requirements: L2-WRT-030, L2-WRT-027
+#[test]
+fn standard_wraps_are_counted_before_the_filters() {
+    let tmp = TempDir::new();
+    let input = tmp.write(
+        "wrap.mie",
+        &[
+            standard_record(1, 100),
+            standard_record(2, 4_294_967_290),
+            standard_record(2, 5),
+            standard_record(1, 200),
+        ]
+        .concat(),
+    );
+    let decode = |extra: &[&str]| {
+        let mut args: Vec<std::ffi::OsString> = vec!["decode".into(), input.clone().into()];
+        args.extend(
+            [
+                "--input-time-format",
+                "standard",
+                "--time-anchor",
+                "2026-07-11T15:00:00Z",
+                "--standard-tick-rate-hz",
+                "1000000",
+                "--output-time-format",
+                "iso",
+            ]
+            .map(Into::into),
+        );
+        args.extend(extra.iter().map(Into::into));
+        run(args)
+    };
+    let all = decode(&["--threads", "0"]);
+    assert_eq!(exit_code(&all), 0);
+    let all = String::from_utf8(all.stdout).unwrap();
+    let rt1: Vec<&str> = all
+        .lines()
+        .filter(|l| l.split(',').nth(1) == Some("1"))
+        .collect();
+    assert_eq!(rt1.len(), 2, "{all}");
+    // 200 + 2^32 - 100 ticks at 1 MHz after the anchor.
+    assert!(
+        rt1[1].starts_with("2026-07-11T16:11:34.967396"),
+        "{}",
+        rt1[1]
+    );
+    for threads in ["0", "2"] {
+        let kept = decode(&["--include-rts", "1", "--threads", threads]);
+        assert_eq!(exit_code(&kept), 0);
+        let stderr = String::from_utf8_lossy(&kept.stderr);
+        assert_eq!(
+            stderr.matches("went backwards 1 time(s)").count(),
+            1,
+            "{stderr}"
+        );
+        let text = String::from_utf8(kept.stdout).unwrap();
+        let rows: Vec<&str> = text.lines().skip(1).collect();
+        // DELTA is the RT/MSG's own, so it agrees as well.
+        assert_eq!(rows, rt1, "threads {threads}");
+    }
+}
+
+/// A run whose filters drop every record refuses the time settings an
+/// unfiltered run refuses, with the same exit and nothing committed
+/// (L2-WRT-030): the kind is settled from the recording's first record, not
+/// from the first record written.
+/// Requirements: L2-WRT-030, L1-EXIT-002
+#[test]
+fn time_settings_are_checked_when_every_record_is_filtered() {
+    let tmp = TempDir::new();
+    let locked = tmp.write("locked.mie", &one_valid_record());
+    let freerun = tmp.write("freerun.mie", &freerun_record());
+    let standard = tmp.write("standard.mie", &standard_record(1, 100));
+    let anchor = ["--time-anchor", "2026-07-11T15:00:00Z"];
+    let mut cases: Vec<(&Path, Vec<&str>)> = vec![
+        (
+            &locked,
+            [&anchor[..], &["--output-time-format", "iso"]].concat(),
+        ),
+        (
+            &freerun,
+            vec!["--year", "2026", "--output-time-format", "iso"],
+        ),
+        (
+            &standard,
+            vec![
+                "--input-time-format",
+                "standard",
+                "--year",
+                "2026",
+                "--output-time-format",
+                "dom",
+            ],
+        ),
+        (
+            &standard,
+            [
+                &anchor[..],
+                &[
+                    "--input-time-format",
+                    "standard",
+                    "--output-time-format",
+                    "iso",
+                ],
+            ]
+            .concat(),
+        ),
+    ];
+    if cfg!(feature = "parquet") {
+        cases.push((&locked, [&anchor[..], &["--format", "parquet"]].concat()));
+        cases.push((
+            &standard,
+            [
+                &anchor[..],
+                &["--input-time-format", "standard", "--format", "parquet"],
+            ]
+            .concat(),
+        ));
+    }
+    let output = tmp.path().join("out.data");
+    for (input, extra) in &cases {
+        let decode = |filter: &[&str]| {
+            let mut args: Vec<std::ffi::OsString> =
+                vec!["decode".into(), input.into(), "-o".into()];
+            args.push(output.clone().into());
+            args.extend(extra.iter().chain(filter).map(Into::into));
+            run(args)
+        };
+        let unfiltered = decode(&[]);
+        assert_eq!(exit_code(&unfiltered), 2, "{extra:?}");
+        assert!(!output.exists(), "{extra:?}: nothing committed");
+        let filtered = decode(&["--include-rts", "30"]);
+        assert_eq!(exit_code(&filtered), 2, "{extra:?}");
+        assert!(!output.exists(), "{extra:?}: nothing committed");
+    }
+}

@@ -794,3 +794,49 @@ def test_the_user_guide_time_stamp_values_are_the_decoders(
     assert EPOCH + timedelta(microseconds=documented["--year 2024"]) == datetime(
         2024, 12, 30, 23, 59, 59, 950175, tzinfo=UTC
     )
+
+
+def _standard_record(rt: int, counter: int) -> bytes:
+    """A 70-byte Standard-timestamp record (the conformance suite's layout) for `rt`."""
+    words = [0x2302, counter >> 16, counter & 0xFFFF, (rt << 11) | (11 << 5) | 30, 0x0400]
+    words += [0, 0, 0x002F, 0xCA22, 0x002F, 0xCA22] + [0] * 22 + [0xC771, 0x7800]
+    return b"".join(w.to_bytes(2, "little") for w in words)
+
+
+@pytest.mark.requirement("L2-WRT-030")
+@pytest.mark.parametrize("threads", ["0", "2"])
+def test_a_filtered_wrap_still_counts(tmp_path: Path, threads: str) -> None:
+    """A Standard counter's wraps are the recording's: a filter that drops the records
+    around a wrap leaves the records after it 2^32 ticks on, as an unfiltered decode has
+    them."""
+    source = tmp_path / "wrap.mie"
+    source.write_bytes(
+        b"".join(
+            _standard_record(rt, counter)
+            for rt, counter in [(1, 100), (2, 4_294_967_290), (2, 5), (1, 200)]
+        )
+    )
+    output = tmp_path / "out.parquet"
+    anchor = "2026-07-11T15:00:00Z"
+    argv = ["decode", str(source), "--format", "parquet", "-o", str(output)]
+    argv += ["--input-time-format", "standard", "--standard-tick-rate-hz", "1000000"]
+    argv += ["--time-anchor", anchor, "--include-rts", "1", "--threads", threads]
+    assert main(argv) == 0
+    start = (anchor_datetime(anchor) - EPOCH) // timedelta(microseconds=1)
+    assert _time_column(pq.read_table(output)) == [start, start + 200 + 2**32 - 100]
+
+
+@pytest.mark.requirement("L2-WRT-030")
+def test_a_file_no_record_reached_still_states_its_kind(
+    tmp_path: Path, recordings: dict[str, Path]
+) -> None:
+    """When the filters drop every record, the kind is the recording's first record's: the
+    footer states it and TIME_STAMP has its type."""
+    output = tmp_path / "out.parquet"
+    argv = ["decode", str(recordings["a-small"]), "--format", "parquet", "-o", str(output)]
+    assert main([*argv, "--year", "2024", "--include-rts", "30", "--exclude-types", "0x20"]) == 0
+    table = pq.read_table(output)
+    assert table.num_rows == 0
+    assert pa.types.is_timestamp(table.schema.field("TIME_STAMP").type)
+    meta = pq.ParquetFile(output).metadata.metadata or {}
+    assert meta[b"aero1553.time_stamp"] == b"timestamp-utc"

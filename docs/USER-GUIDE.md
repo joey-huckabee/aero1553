@@ -431,7 +431,8 @@ A year given for a freerun or Standard recording has no effect.
 **A Standard counter that wraps.** A 32-bit counter at 1 MHz wraps every 71.6
 minutes. When a reading is below the one before it, the decoder takes that as one
 wrap and adds 2^32 ticks, so time keeps moving forward, and WARNs once with the
-count of wraps. If your recorder can reset its counter mid-recording, check that
+count of wraps. Wraps are counted over every record in the recording, so a filter
+that drops the records around a wrap does not change the times of the rows it keeps. If your recorder can reset its counter mid-recording, check that
 WARN.
 
 ### Site-wide configuration
@@ -978,7 +979,7 @@ Every key is in every file; a setting you did not give is the empty string:
 | Key | Value |
 |---|---|
 | `aero1553.version` | the decoder's version, e.g. `5.13.0` |
-| `aero1553.time_stamp` | the kind, from the table above; empty in a file with no records |
+| `aero1553.time_stamp` | the kind, from the table above, even when the filters kept no row; empty only for a recording with no records |
 | `aero1553.year` | `--year`, e.g. `2024` |
 | `aero1553.utc_offset` | `--utc-offset`, `Z` or `+HH:MM` / `-HH:MM`; `Z` when not given, since that is the offset applied |
 | `aero1553.time_anchor` | `--time-anchor`, as you wrote it |
