@@ -823,7 +823,7 @@ num_rows: 723
 num_row_groups: 1
 format_version: 1.0
 
-aero1553.version: 5.13.0
+aero1553.version: 5.14.0
 aero1553.time_stamp: timestamp-utc
 aero1553.year: 2024
 aero1553.utc_offset: Z
@@ -978,7 +978,7 @@ Every key is in every file; a setting you did not give is the empty string:
 
 | Key | Value |
 |---|---|
-| `aero1553.version` | the decoder's version, e.g. `5.13.0` |
+| `aero1553.version` | the decoder's version, e.g. `5.14.0` |
 | `aero1553.time_stamp` | the kind, from the table above, even when the filters kept no row; empty only for a recording with no records |
 | `aero1553.year` | `--year`, e.g. `2024` |
 | `aero1553.utc_offset` | `--utc-offset`, `Z` or `+HH:MM` / `-HH:MM`; `Z` when not given, since that is the offset applied |

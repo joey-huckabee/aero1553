@@ -19,6 +19,14 @@ shared behavior) holds at any compatible version pair. See
 
 ## [Unreleased]
 
+## [5.14.0] — 2026-12-20
+
+Parquet for a data lake. `decode --parquet-profile impala|iceberg` types the file for Impala
+and Hive or for an Iceberg lakehouse, and the new `sql` subcommand writes the `CREATE TABLE`
+statement that loads it, checked against Trino in CI. tablekit 0.12.0 is vendored with every
+output byte unchanged, and ten defects from a source review of 5.13.0 are fixed. One Rust API
+struct gains a field (`ParquetSettings.profile`); CSV output is unchanged.
+
 ### Added
 
 - **`aero1553 sql`: the table for the Parquet files** (`L1-OUT-006`, `L2-CLI-026`,
@@ -7101,7 +7109,8 @@ Both implementations ship from the same commit at v1.0.0.
 - The CHANGELOG starts here. Earlier history exists in `git log` but is
   not retroactively documented as separate entries.
 
-[Unreleased]: https://github.com/joey-huckabee/aero1553/compare/v5.13.0...HEAD
+[Unreleased]: https://github.com/joey-huckabee/aero1553/compare/v5.14.0...HEAD
+[5.14.0]: https://github.com/joey-huckabee/aero1553/compare/v5.13.0...v5.14.0
 [5.13.0]: https://github.com/joey-huckabee/aero1553/compare/v5.12.0...v5.13.0
 [5.12.0]: https://github.com/joey-huckabee/aero1553/compare/v5.11.1...v5.12.0
 [5.11.1]: https://github.com/joey-huckabee/aero1553/compare/v5.11.0...v5.11.1
