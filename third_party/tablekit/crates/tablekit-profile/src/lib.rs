@@ -1,34 +1,61 @@
-//! Explicit, validated SQL and Parquet schemas loaded before any records are written.
+//! Shared SQL type names and Parquet schema mappings.
 //!
-//! The bundled profile is data in this crate's `profiles/cloudera-impala-hive-v1.toml`, inside
-//! the crate so that a packaged copy builds. Both the SQL generator and the Parquet writer
-//! consume this contract; no values are sampled for types.
-//! Profile parsing and validation happen once, outside the writing loops.
+//! Built-ins are Rust data. Enable the non-default `custom-profile` feature to
+//! load validated custom TOML. Applications own naming and SQL generation.
 //!
 //! ```
-//! use tablekit::{DataType};
-//! use tablekit_profile::TargetProfile;
-//! let profile = TargetProfile::builtin()?;
-//! assert_eq!(profile.mapping(DataType::U64)?.sql, "DECIMAL(20,0)");
-//! # Ok::<(), tablekit_profile::ProfileError>(())
+//! use tablekit::DataType;
+//! use tablekit_profile::Profile;
+//!
+//! let profile = Profile::lookup("cloudera-impala-hive-v1").ok_or("unknown profile")?;
+//! assert_eq!(profile.mapping(DataType::U64)?.sql_type(), "DECIMAL(20,0)");
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+
+//! Both built-ins are available with default features.
+//!
+//! ```
+//! use tablekit::DataType;
+//! use tablekit_profile::Profile;
+//! for (id, reading_type) in [
+//!     ("cloudera-impala-hive-v1", "SMALLINT"),
+//!     ("iceberg-lakehouse-v1", "INTEGER"),
+//! ] {
+//!     let profile = Profile::lookup(id).ok_or("unknown target profile")?;
+//!     let reading = profile.mapping(DataType::U8)?;
+//!     let equipment = profile.mapping(DataType::Text)?;
+//!     assert_eq!(reading.sql_type(), reading_type);
+//!     let _schema = [("reading", reading.parquet()), ("equipment", equipment.parquet())];
+//!     let _rules = profile.identifier_rules();
+//!     let _dialect = profile.dialect().id();
+//!     let _ids = profile.field_id_policy();
+//! }
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashSet};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt;
-use std::path::Path;
+use std::num::NonZeroUsize;
 use std::sync::OnceLock;
 
-use serde::Deserialize;
 use tablekit::DataType;
 
-include!(concat!(env!("OUT_DIR"), "/compatibility.rs"));
+#[cfg(feature = "custom-profile")]
+mod custom;
 
-/// The editable source of the default profile, also useful for making a custom profile.
+/// Application-neutral TOML example for the default profile.
 pub const BUILTIN_TOML: &str = include_str!("../profiles/cloudera-impala-hive-v1.toml");
+/// Bundled unsigned 64-bit SQL type.
+pub const BUILTIN_UINT64_TYPE: &str = DECIMAL.sql;
+/// Bundled identifier limit in UTF-8 bytes.
+pub const BUILTIN_MAX_IDENTIFIER: usize = 128;
+/// Largest field ID available to an Iceberg data column.
+pub const ICEBERG_MAX_FIELD_ID: i32 = 2_147_483_447;
 
-/// A profile that could not be read, or would make an unsupported or lossy schema.
+/// A profile, mapping or identifier error.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProfileError(pub String);
 
@@ -40,17 +67,392 @@ impl fmt::Display for ProfileError {
 
 impl std::error::Error for ProfileError {}
 
-/// Explicit SQL type and Parquet schema for one source type. No field is inferred.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+/// SQL dialect targeted by a profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SqlDialect {
+    /// Impala and Hive compatibility settings.
+    ImpalaHive,
+    /// Trino SQL over Iceberg.
+    TrinoIceberg,
+}
+
+impl SqlDialect {
+    /// Stable dialect identifier.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::ImpalaHive => "impala-hive",
+            Self::TrinoIceberg => "trino-iceberg",
+        }
+    }
+}
+
+/// Rules for application-generated ASCII identifiers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdentifierRules {
+    dialect: SqlDialect,
+    profile_limit: Option<usize>,
+}
+
+impl IdentifierRules {
+    /// Effective limit on the unquoted identifier's UTF-8 byte length.
+    #[must_use]
+    pub fn max_bytes(self, deployment_limit: Option<NonZeroUsize>) -> Option<usize> {
+        match (self.profile_limit, deployment_limit.map(NonZeroUsize::get)) {
+            (Some(profile), Some(deployment)) => Some(profile.min(deployment)),
+            (limit, None) | (None, limit) => limit,
+        }
+    }
+
+    /// Case-insensitive comparison key for generated identifiers.
+    #[must_use]
+    pub fn collision_key(self, name: &str) -> String {
+        name.to_ascii_lowercase()
+    }
+
+    /// Validates a generated identifier and returns its canonical spelling.
+    ///
+    /// The caller handles SQL keywords and quoting.
+    ///
+    /// # Errors
+    /// The name is outside the generated ASCII subset or exceeds the effective limit.
+    pub fn normalize_generated(
+        self,
+        name: &str,
+        deployment_limit: Option<NonZeroUsize>,
+    ) -> Result<String, ProfileError> {
+        let mut bytes = name.bytes();
+        let valid_start = bytes.next().is_some_and(|c| match self.dialect {
+            SqlDialect::ImpalaHive => c.is_ascii_alphabetic() || c == b'_',
+            SqlDialect::TrinoIceberg => c.is_ascii_alphabetic(),
+        });
+        if !valid_start
+            || !bytes.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            || self
+                .max_bytes(deployment_limit)
+                .is_some_and(|n| name.len() > n)
+        {
+            return Err(ProfileError(format!(
+                "invalid generated identifier {name:?}"
+            )));
+        }
+        Ok(match self.dialect {
+            SqlDialect::ImpalaHive => name.into(),
+            SqlDialect::TrinoIceberg => self.collision_key(name),
+        })
+    }
+}
+
+/// Parquet field ID policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FieldIdPolicy {
+    /// Omit IDs.
+    Omit,
+    /// Default to sequential IDs starting at one, or accept a complete override.
+    Sequential {
+        /// Largest allowed ID.
+        max: i32,
+    },
+}
+
+/// Parquet physical representation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ParquetPhysicalType {
+    /// BOOLEAN.
+    Boolean,
+    /// INT32.
+    Int32,
+    /// INT64.
+    Int64,
+    /// FLOAT.
+    Float,
+    /// DOUBLE.
+    Double,
+    /// `BYTE_ARRAY`.
+    ByteArray,
+    /// `FIXED_LEN_BYTE_ARRAY`.
+    FixedLenByteArray,
+}
+
+impl ParquetPhysicalType {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Boolean => "BOOLEAN",
+            Self::Int32 => "INT32",
+            Self::Int64 => "INT64",
+            Self::Float => "FLOAT",
+            Self::Double => "DOUBLE",
+            Self::ByteArray => "BYTE_ARRAY",
+            Self::FixedLenByteArray => "FIXED_LEN_BYTE_ARRAY",
+        }
+    }
+}
+
+/// Logical annotation for the physical Parquet type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ParquetLogicalType {
+    /// No annotation.
+    None,
+    /// Signed integer with a logical width in bits.
+    SignedInteger(i8),
+    /// Decimal annotation.
+    Decimal,
+    /// UTF-8 string.
+    String,
+    /// UTC microsecond timestamp.
+    TimestampMicrosUtc,
+}
+
+impl ParquetLogicalType {
+    fn label(self) -> String {
+        match self {
+            Self::None => "NONE".into(),
+            Self::SignedInteger(bits) => format!("INTEGER({bits},signed)"),
+            Self::Decimal => "DECIMAL".into(),
+            Self::String => "STRING".into(),
+            Self::TimestampMicrosUtc => "TIMESTAMP(MICROS,true)".into(),
+        }
+    }
+}
+
+/// Validated Parquet storage and annotation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParquetType {
+    physical: ParquetPhysicalType,
+    logical: ParquetLogicalType,
+    length: Option<i32>,
+    precision: Option<i32>,
+    scale: Option<i32>,
+}
+
+impl ParquetType {
+    /// Physical representation.
+    #[must_use]
+    pub const fn physical(self) -> ParquetPhysicalType {
+        self.physical
+    }
+    /// Logical annotation.
+    #[must_use]
+    pub const fn logical(self) -> ParquetLogicalType {
+        self.logical
+    }
+    /// Fixed-length binary width, in bytes.
+    #[must_use]
+    pub const fn fixed_length(self) -> Option<i32> {
+        self.length
+    }
+    /// Decimal precision.
+    #[must_use]
+    pub const fn precision(self) -> Option<i32> {
+        self.precision
+    }
+    /// Decimal scale.
+    #[must_use]
+    pub const fn scale(self) -> Option<i32> {
+        self.scale
+    }
+}
+
+/// The SQL type and Parquet representation for one tablekit type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProfileMapping {
+    sql: &'static str,
+    parquet: ParquetType,
+}
+
+impl ProfileMapping {
+    /// SQL type name in the profile dialect.
+    #[must_use]
+    pub const fn sql_type(self) -> &'static str {
+        self.sql
+    }
+    /// Parquet representation.
+    #[must_use]
+    pub const fn parquet(self) -> ParquetType {
+        self.parquet
+    }
+}
+
+use ParquetLogicalType as L;
+use ParquetPhysicalType as P;
+
+const fn mapping(sql: &'static str, physical: P, logical: L) -> ProfileMapping {
+    ProfileMapping {
+        sql,
+        parquet: ParquetType {
+            physical,
+            logical,
+            length: None,
+            precision: None,
+            scale: None,
+        },
+    }
+}
+
+const BOOLEAN: ProfileMapping = mapping("BOOLEAN", P::Boolean, L::None);
+const TINYINT: ProfileMapping = mapping("TINYINT", P::Int32, L::SignedInteger(8));
+const SMALLINT: ProfileMapping = mapping("SMALLINT", P::Int32, L::SignedInteger(16));
+const INT: ProfileMapping = mapping("INT", P::Int32, L::SignedInteger(32));
+const BIGINT: ProfileMapping = mapping("BIGINT", P::Int64, L::SignedInteger(64));
+const FLOAT: ProfileMapping = mapping("FLOAT", P::Float, L::None);
+const DOUBLE: ProfileMapping = mapping("DOUBLE", P::Double, L::None);
+const STRING: ProfileMapping = mapping("STRING", P::ByteArray, L::String);
+const TIMESTAMP: ProfileMapping = mapping("TIMESTAMP", P::Int64, L::TimestampMicrosUtc);
+const DECIMAL: ProfileMapping = ProfileMapping {
+    sql: "DECIMAL(20,0)",
+    parquet: ParquetType {
+        physical: P::FixedLenByteArray,
+        logical: L::Decimal,
+        length: Some(9),
+        precision: Some(20),
+        scale: Some(0),
+    },
+};
+
+static IMPALA: Profile = Profile {
+    id: Cow::Borrowed("cloudera-impala-hive-v1"),
+    dialect: SqlDialect::ImpalaHive,
+    identifiers: IdentifierRules {
+        dialect: SqlDialect::ImpalaHive,
+        profile_limit: Some(BUILTIN_MAX_IDENTIFIER),
+    },
+    field_ids: FieldIdPolicy::Omit,
+    mappings: Cow::Borrowed(&[
+        (DataType::Bool, BOOLEAN),
+        (DataType::I8, TINYINT),
+        (DataType::I16, SMALLINT),
+        (DataType::I32, INT),
+        (DataType::I64, BIGINT),
+        (DataType::U8, SMALLINT),
+        (DataType::U16, INT),
+        (DataType::U32, BIGINT),
+        (DataType::U64, DECIMAL),
+        (DataType::F32, FLOAT),
+        (DataType::F64, DOUBLE),
+        (DataType::Text, STRING),
+        (DataType::TimestampMicrosUtc, TIMESTAMP),
+    ]),
+};
+
+const ICEBERG_INT: ProfileMapping = mapping("INTEGER", P::Int32, L::None);
+const ICEBERG_LONG: ProfileMapping = mapping("BIGINT", P::Int64, L::None);
+
+static ICEBERG: Profile = Profile {
+    id: Cow::Borrowed("iceberg-lakehouse-v1"),
+    dialect: SqlDialect::TrinoIceberg,
+    identifiers: IdentifierRules {
+        dialect: SqlDialect::TrinoIceberg,
+        profile_limit: None,
+    },
+    field_ids: FieldIdPolicy::Sequential {
+        max: ICEBERG_MAX_FIELD_ID,
+    },
+    mappings: Cow::Borrowed(&[
+        (DataType::Bool, BOOLEAN),
+        (DataType::I8, ICEBERG_INT),
+        (DataType::I16, ICEBERG_INT),
+        (DataType::U8, ICEBERG_INT),
+        (DataType::U16, ICEBERG_INT),
+        (DataType::I32, ICEBERG_INT),
+        (DataType::I64, ICEBERG_LONG),
+        (DataType::U32, ICEBERG_LONG),
+        (DataType::U64, DECIMAL),
+        (DataType::F32, mapping("REAL", P::Float, L::None)),
+        (DataType::F64, DOUBLE),
+        (DataType::Text, mapping("VARCHAR", P::ByteArray, L::String)),
+        (
+            DataType::TimestampMicrosUtc,
+            mapping(
+                "TIMESTAMP(6) WITH TIME ZONE",
+                P::Int64,
+                L::TimestampMicrosUtc,
+            ),
+        ),
+    ]),
+};
+
+/// Application-independent storage and SQL dialect policy.
+#[derive(Clone, Debug)]
+pub struct Profile {
+    id: Cow<'static, str>,
+    dialect: SqlDialect,
+    identifiers: IdentifierRules,
+    field_ids: FieldIdPolicy,
+    mappings: Cow<'static, [(DataType, ProfileMapping)]>,
+}
+
+impl Profile {
+    /// The default Impala profile.
+    #[must_use]
+    pub const fn builtin() -> &'static Self {
+        &IMPALA
+    }
+
+    /// Finds a built-in by its exact, case-sensitive profile ID.
+    #[must_use]
+    pub fn lookup(id: &str) -> Option<&'static Self> {
+        [&IMPALA, &ICEBERG]
+            .into_iter()
+            .find(|profile| profile.id() == id)
+    }
+
+    /// Profile identity.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    /// Dialect selected by this profile.
+    #[must_use]
+    pub const fn dialect(&self) -> SqlDialect {
+        self.dialect
+    }
+    /// Identifier rules for this profile.
+    #[must_use]
+    pub const fn identifier_rules(&self) -> IdentifierRules {
+        self.identifiers
+    }
+    /// Parquet field ID policy.
+    #[must_use]
+    pub const fn field_id_policy(&self) -> FieldIdPolicy {
+        self.field_ids
+    }
+
+    /// Resolves a lossless mapping by source type.
+    ///
+    /// # Errors
+    /// The type is absent from a custom profile.
+    pub fn mapping(&self, source: DataType) -> Result<&ProfileMapping, ProfileError> {
+        self.mappings
+            .iter()
+            .find_map(|(ty, mapping)| (*ty == source).then_some(mapping))
+            .ok_or_else(|| unknown_type(type_key(source)))
+    }
+}
+
+#[cold]
+fn unknown_type(key: &str) -> ProfileError {
+    ProfileError(format!("unknown source type {key:?}"))
+}
+
+/// Compatibility view of one source type's mapping.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "custom-profile",
+    derive(serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct TypeMapping {
     /// SQL type spelling.
     pub sql: String,
     /// Parquet primitive type spelling.
     pub physical: String,
-    /// Parquet annotation, including the signed width for integers.
+    /// Parquet logical annotation.
     pub logical: String,
-    /// Fixed byte array length, required only for decimals.
+    /// Fixed binary width.
     pub length: Option<i32>,
     /// Decimal precision.
     pub precision: Option<i32>,
@@ -58,95 +460,76 @@ pub struct TypeMapping {
     pub scale: Option<i32>,
 }
 
-/// An application-supplied record or partition column.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SqlColumn {
-    /// Output identifier.
-    pub name: String,
-    /// Canonical source type, resolved through the profile mappings.
-    pub data_type: String,
-    /// Literal SQL column comment.
-    pub comment: String,
+impl From<ProfileMapping> for TypeMapping {
+    fn from(value: ProfileMapping) -> Self {
+        let p = value.parquet();
+        Self {
+            sql: value.sql.into(),
+            physical: p.physical.label().into(),
+            logical: p.logical.label(),
+            length: p.length,
+            precision: p.precision,
+            scale: p.scale,
+        }
+    }
 }
 
-/// Templates supplied by the profile, with named placeholders.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CommentTemplates {
-    /// Primitive field.
-    pub field: String,
-    /// Character array.
-    pub text: String,
-    /// Enum name.
-    pub enum_name: String,
-    /// Enum name where a number has aliases.
-    pub enum_alias: String,
-    /// Enum numeric code.
-    pub enum_code: String,
-}
-
-/// SQL schema and presentation policy. Templates are opaque to the table writer.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SqlProfile {
-    /// Prefix for the database derived from the source version.
-    pub database_prefix: String,
-    /// Separator for flattened paths.
-    pub path_separator: String,
-    /// Maximum identifier length.
-    pub max_identifier: usize,
-    /// Text used when no source version is given.
-    pub missing_version: String,
-    /// SQL file header template.
-    pub header: String,
-    /// Table comment template.
-    pub table_comment: String,
-    /// Field comment templates.
-    pub comments: CommentTemplates,
-    /// Extra columns, before the source fields.
-    pub record_columns: Vec<SqlColumn>,
-    /// Partition columns, in order.
-    pub partition_columns: Vec<SqlColumn>,
-}
-
-/// A fully validated target profile. Construct through [`Self::parse`] or [`Self::load`].
+/// Compatibility wrapper for the default profile and validated custom profiles.
 #[derive(Clone, Debug)]
 pub struct TargetProfile {
-    schema_version: u32,
-    id: String,
+    profile: Profile,
     mappings: BTreeMap<String, TypeMapping>,
-    sql: SqlProfile,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawProfile {
-    schema_version: u32,
-    id: String,
-    mappings: BTreeMap<String, TypeMapping>,
-    sql: SqlProfile,
-}
+impl TargetProfile {
+    /// Compatibility accessor for the bundled Impala profile.
+    ///
+    /// # Errors
+    /// The return type retains the previous fallible signature. The built-in is Rust data.
+    pub fn builtin() -> Result<&'static Self, ProfileError> {
+        static DEFAULT: OnceLock<TargetProfile> = OnceLock::new();
+        Ok(DEFAULT.get_or_init(|| Self {
+            profile: Profile::builtin().clone(),
+            mappings: IMPALA
+                .mappings
+                .iter()
+                .map(|&(ty, m)| (type_key(ty).into(), m.into()))
+                .collect(),
+        }))
+    }
 
-const TYPES: [DataType; 13] = [
-    DataType::Bool,
-    DataType::I8,
-    DataType::I16,
-    DataType::I32,
-    DataType::I64,
-    DataType::U8,
-    DataType::U16,
-    DataType::U32,
-    DataType::U64,
-    DataType::F32,
-    DataType::F64,
-    DataType::Text,
-    DataType::TimestampMicrosUtc,
-];
+    /// Borrows the generic profile used for writes and SQL type lookup.
+    #[must_use]
+    pub const fn profile(&self) -> &Profile {
+        &self.profile
+    }
+
+    /// Profile identity.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        self.profile.id()
+    }
+
+    /// Resolves a compatibility mapping.
+    ///
+    /// # Errors
+    /// The requested mapping is absent.
+    pub fn mapping(&self, source: DataType) -> Result<&TypeMapping, ProfileError> {
+        self.named_mapping(type_key(source))
+    }
+
+    /// Resolves a mapping by its canonical source key.
+    ///
+    /// # Errors
+    /// The key is unknown.
+    pub fn named_mapping(&self, key: &str) -> Result<&TypeMapping, ProfileError> {
+        self.mappings.get(key).ok_or_else(|| unknown_type(key))
+    }
+}
 
 /// Canonical profile key for a tablekit source type.
 #[must_use]
-pub fn type_key(data_type: DataType) -> &'static str {
+pub const fn type_key(data_type: DataType) -> &'static str {
     match data_type {
         DataType::Bool => "bool",
         DataType::I8 => "int8",
@@ -162,257 +545,6 @@ pub fn type_key(data_type: DataType) -> &'static str {
         DataType::Text => "text",
         DataType::TimestampMicrosUtc => "timestamp_micros_utc",
     }
-}
-
-impl TargetProfile {
-    /// Reads and validates TOML. Missing entries, unknown settings, unsupported conversions,
-    /// mismatched SQL/Parquet types and unknown template placeholders are errors.
-    ///
-    /// # Errors
-    /// Returns a diagnostic identifying the invalid profile entry.
-    pub fn parse(text: &str) -> Result<Self, ProfileError> {
-        let raw: RawProfile = toml::from_str(text).map_err(|e| ProfileError(e.to_string()))?;
-        let profile = Self {
-            schema_version: raw.schema_version,
-            id: raw.id,
-            mappings: raw.mappings,
-            sql: raw.sql,
-        };
-        profile.validate()?;
-        Ok(profile)
-    }
-
-    /// Reads and validates a profile from disk.
-    ///
-    /// # Errors
-    /// The file cannot be read or is not a supported profile.
-    pub fn load(path: &Path) -> Result<Self, ProfileError> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| ProfileError(format!("{}: {e}", path.display())))?;
-        Self::parse(&text).map_err(|e| ProfileError(format!("{}: {e}", path.display())))
-    }
-
-    /// The bundled profile, parsed and validated once per process.
-    ///
-    /// # Errors
-    /// The bundled profile is invalid (a packaging error).
-    pub fn builtin() -> Result<&'static Self, ProfileError> {
-        static PROFILE: OnceLock<Result<TargetProfile, ProfileError>> = OnceLock::new();
-        PROFILE
-            .get_or_init(|| Self::parse(BUILTIN_TOML))
-            .as_ref()
-            .map_err(Clone::clone)
-    }
-
-    /// Stable profile identity, which should be versioned when its output changes.
-    #[must_use]
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-
-    /// SQL policy from this profile.
-    #[must_use]
-    pub fn sql(&self) -> &SqlProfile {
-        &self.sql
-    }
-
-    /// Projects configured partition columns into caller order, preserving their types/comments.
-    /// An empty list selects an unpartitioned table. The bundled profile keeps all six.
-    ///
-    /// # Errors
-    /// A selected name is absent from this profile or repeated.
-    pub fn select_partitions(&self, names: &[String]) -> Result<Self, ProfileError> {
-        let mut selected = self.clone();
-        selected.sql.partition_columns = names
-            .iter()
-            .map(|name| {
-                self.sql
-                    .partition_columns
-                    .iter()
-                    .find(|c| &c.name == name)
-                    .cloned()
-                    .ok_or_else(|| {
-                        ProfileError(format!(
-                            "partition {name:?} is not configured in profile {}",
-                            self.id
-                        ))
-                    })
-            })
-            .collect::<Result<_, _>>()?;
-        selected.validate()?;
-        Ok(selected)
-    }
-
-    /// Resolves a type without fallback or coercion. Legacy profiles may omit the new
-    /// timestamp mapping while retaining every existing mapping.
-    ///
-    /// # Errors
-    /// The requested mapping is absent, notably [`DataType::TimestampMicrosUtc`] in a
-    /// legacy-only profile.
-    pub fn mapping(&self, data_type: DataType) -> Result<&TypeMapping, ProfileError> {
-        self.named_mapping(type_key(data_type))
-    }
-
-    /// Resolves a canonical source key used by a configured extra column.
-    ///
-    /// # Errors
-    /// The key is unknown.
-    pub fn named_mapping(&self, key: &str) -> Result<&TypeMapping, ProfileError> {
-        self.mappings
-            .get(key)
-            .ok_or_else(|| ProfileError(format!("unknown source type {key:?}")))
-    }
-
-    fn validate(&self) -> Result<(), ProfileError> {
-        if self.schema_version != 1 || self.id.trim().is_empty() {
-            return Err(ProfileError(
-                "expected schema_version = 1 and a nonempty id".into(),
-            ));
-        }
-        let timestamp_present = self
-            .mappings
-            .contains_key(type_key(DataType::TimestampMicrosUtc));
-        let required_count = TYPES.len() - usize::from(!timestamp_present);
-        if self.mappings.len() != required_count {
-            return Err(ProfileError(
-                "mappings require the 12 legacy canonical types and optionally timestamp_micros_utc".into(),
-            ));
-        }
-        for data_type in TYPES {
-            if data_type == DataType::TimestampMicrosUtc && !timestamp_present {
-                continue;
-            }
-            let key = type_key(data_type);
-            let m = self.named_mapping(key)?;
-            validate_mapping(data_type, m)
-                .map_err(|e| ProfileError(format!("mappings.{key}: {e}")))?;
-        }
-        let mut names = HashSet::new();
-        for column in self
-            .sql
-            .record_columns
-            .iter()
-            .chain(&self.sql.partition_columns)
-        {
-            self.named_mapping(&column.data_type)?;
-            let name = &column.name;
-            if !valid_identifier(name)
-                || name.len() > self.sql.max_identifier
-                || !names.insert(name.to_ascii_lowercase())
-            {
-                return Err(ProfileError(format!(
-                    "invalid or duplicate configured column {name:?}"
-                )));
-            }
-        }
-        if self.sql.max_identifier == 0
-            || self.sql.max_identifier > 128
-            || self.sql.path_separator != "_"
-            || self.sql.database_prefix != "cmm_"
-        {
-            return Err(ProfileError("this version requires path_separator = '_' and database_prefix = 'cmm_', and max_identifier in 1..=128".into()));
-        }
-        // Record columns remain fixed. Partitions may select/reorder the known capture fields;
-        // consumers use this validated order for both directories and SQL declarations.
-        let expected_records = BUILTIN_RECORD_COLUMNS.iter().map(|c| c.0);
-        if !self
-            .sql
-            .record_columns
-            .iter()
-            .map(|c| c.name.as_str())
-            .eq(expected_records)
-            || self.sql.partition_columns.iter().any(|c| {
-                !BUILTIN_PARTITION_COLUMNS
-                    .iter()
-                    .any(|known| known.0 == c.name)
-            })
-            || self
-                .sql
-                .record_columns
-                .iter()
-                .any(|c| c.data_type != "float64")
-            || self
-                .sql
-                .partition_columns
-                .iter()
-                .any(|c| c.data_type != "text")
-        {
-            return Err(ProfileError(
-                "record layout must remain fixed; partition columns must be known capture fields of type text"
-                    .into(),
-            ));
-        }
-        validate_template(&self.sql.header, &["package", "version"])?;
-        validate_template(
-            &self.sql.table_comment,
-            &["label", "message_name", "qualified_type", "size"],
-        )?;
-        for text in [
-            &self.sql.comments.field,
-            &self.sql.comments.text,
-            &self.sql.comments.enum_name,
-            &self.sql.comments.enum_alias,
-            &self.sql.comments.enum_code,
-        ] {
-            validate_template(text, &["source_path", "xml_type", "count"])?;
-        }
-        Ok(())
-    }
-}
-
-fn valid_identifier(name: &str) -> bool {
-    !name.is_empty()
-        && !name.as_bytes()[0].is_ascii_digit()
-        && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-}
-
-// Only lossless conversions supported by the column encoders may pass. SQL spelling and
-// Parquet schema are checked together. These are encoder capabilities, not default policy.
-fn validate_mapping(source: DataType, m: &TypeMapping) -> Result<(), String> {
-    let (physical, logical) = match m.sql.as_str() {
-        "BOOLEAN" => ("BOOLEAN", "NONE"),
-        "TINYINT" => ("INT32", "INTEGER(8,signed)"),
-        "SMALLINT" => ("INT32", "INTEGER(16,signed)"),
-        "INT" => ("INT32", "INTEGER(32,signed)"),
-        "BIGINT" => ("INT64", "INTEGER(64,signed)"),
-        "DECIMAL(20,0)" => ("FIXED_LEN_BYTE_ARRAY", "DECIMAL"),
-        "FLOAT" => ("FLOAT", "NONE"),
-        "DOUBLE" => ("DOUBLE", "NONE"),
-        "STRING" => ("BYTE_ARRAY", "STRING"),
-        "TIMESTAMP" => ("INT64", "TIMESTAMP(MICROS,true)"),
-        other => return Err(format!("unsupported SQL type {other:?}")),
-    };
-    if m.physical != physical || m.logical != logical {
-        return Err("SQL type disagrees with the explicit Parquet physical/logical type".into());
-    }
-    let supported = match source {
-        DataType::Bool => m.sql == "BOOLEAN",
-        DataType::I8 => matches!(m.sql.as_str(), "TINYINT" | "SMALLINT" | "INT"),
-        DataType::I16 | DataType::U8 => matches!(m.sql.as_str(), "SMALLINT" | "INT"),
-        DataType::I32 | DataType::U16 => m.sql == "INT",
-        DataType::I64 | DataType::U32 => m.sql == "BIGINT",
-        DataType::U64 => m.sql == "DECIMAL(20,0)",
-        DataType::F32 => m.sql == "FLOAT",
-        DataType::F64 => m.sql == "DOUBLE",
-        DataType::Text => m.sql == "STRING",
-        DataType::TimestampMicrosUtc => m.sql == "TIMESTAMP",
-    };
-    if !supported {
-        return Err("lossy or unsupported conversion from the source type".into());
-    }
-    if source == DataType::U64 {
-        if (m.length, m.precision, m.scale) != (Some(9), Some(20), Some(0)) {
-            return Err("uint64 requires length = 9, precision = 20, scale = 0".into());
-        }
-    } else if m.length.is_some() || m.precision.is_some() || m.scale.is_some() {
-        return Err("length, precision and scale are only supported for uint64 decimal".into());
-    }
-    Ok(())
-}
-
-fn validate_template(template: &str, keys: &[&str]) -> Result<(), ProfileError> {
-    let values: Vec<_> = keys.iter().map(|&key| (key, "")).collect();
-    render(template, &values).map(|_| ())
 }
 
 /// Substitutes named placeholders once. Inserted text is never interpreted as a template.
@@ -463,118 +595,6 @@ pub fn render_into(
     }
     out.push_str(rest);
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bundled_profile_and_generated_constants_agree() {
-        let p = TargetProfile::builtin().unwrap();
-        assert_eq!(p.id(), "cloudera-impala-hive-v1");
-        assert_eq!(p.mapping(DataType::U64).unwrap().sql, BUILTIN_UINT64_TYPE);
-        for (columns, expected) in [
-            (&p.sql.record_columns, BUILTIN_RECORD_COLUMNS),
-            (&p.sql.partition_columns, BUILTIN_PARTITION_COLUMNS),
-        ] {
-            for (column, &(name, sql, comment)) in columns.iter().zip(expected) {
-                assert_eq!(
-                    (
-                        &*column.name,
-                        &*p.named_mapping(&column.data_type).unwrap().sql,
-                        &*column.comment
-                    ),
-                    (name, sql, comment)
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn invalid_profiles_never_fall_back() {
-        for text in [
-            BUILTIN_TOML.replace("schema_version = 1", "schema_version = 2"),
-            BUILTIN_TOML.replace("precision = 20", "precision = 19"),
-            BUILTIN_TOML.replace("[mappings.uint8]", "[mappings.typo]"),
-            BUILTIN_TOML.replace("sql = \"DECIMAL(20,0)\"", "sql = \"BIGINT\""),
-            BUILTIN_TOML.replace("{xml_type}", "{misspelled_type}"),
-            BUILTIN_TOML.replace("max_identifier = 128", "max_identifier = 0"),
-            BUILTIN_TOML.replace("length = 9", "length = 8"),
-            BUILTIN_TOML.replace(
-                "schema_version = 1",
-                "schema_version = 1\nunknown_setting = true",
-            ),
-        ] {
-            assert!(TargetProfile::parse(&text).is_err(), "{text}");
-        }
-    }
-
-    #[test]
-    fn substituted_values_are_literal() {
-        assert_eq!(
-            render(
-                "{source_path}: {xml_type}",
-                &[("source_path", "{xml_type}"), ("xml_type", "bool")]
-            )
-            .unwrap(),
-            "{xml_type}: bool"
-        );
-    }
-
-    #[test]
-    fn partitions_select_order_and_profile_comments_without_changing_types() {
-        let profile = TargetProfile::builtin().unwrap();
-        let selected = profile
-            .select_partitions(&["tail_name".into(), "venue".into()])
-            .unwrap();
-        assert_eq!(
-            selected
-                .sql
-                .partition_columns
-                .iter()
-                .map(|c| c.name.as_str())
-                .collect::<Vec<_>>(),
-            ["tail_name", "venue"]
-        );
-        assert_eq!(
-            selected.sql.partition_columns[0].comment,
-            profile.sql.partition_columns[4].comment
-        );
-        assert_eq!(
-            selected.mapping(DataType::U64).unwrap().sql,
-            profile.mapping(DataType::U64).unwrap().sql
-        );
-        assert_eq!(
-            profile
-                .select_partitions(&[])
-                .unwrap()
-                .sql
-                .partition_columns
-                .len(),
-            0
-        );
-        assert!(
-            profile
-                .select_partitions(&["venue".into(), "venue".into()])
-                .is_err()
-        );
-        assert!(profile.select_partitions(&["unknown".into()]).is_err());
-        let start = BUILTIN_TOML.find("[[sql.partition_columns]]").unwrap();
-        let end = BUILTIN_TOML.find("[mappings.bool]").unwrap();
-        let unpartitioned = format!("{}{}", &BUILTIN_TOML[..start], &BUILTIN_TOML[end..]).replace(
-            "max_identifier = 128",
-            "max_identifier = 128\npartition_columns = []",
-        );
-        assert_eq!(
-            TargetProfile::parse(&unpartitioned)
-                .unwrap()
-                .sql
-                .partition_columns
-                .len(),
-            0
-        );
-    }
 }
 
 #[cfg(test)]

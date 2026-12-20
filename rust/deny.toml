@@ -35,7 +35,7 @@ exceptions = [
     { crate = "zstd-safe", allow = ["BSD-3-Clause"] },
     { crate = "zstd-sys", allow = ["BSD-3-Clause", "BSD-2-Clause"] },
     # The Unicode data tables in unicode-ident, which every proc-macro parser
-    # (syn) reads; reached through serde_derive and zerocopy-derive, at build time.
+    # (syn) reads; reached through zerocopy-derive and wasm-bindgen's macros, at build time.
     { crate = "unicode-ident", allow = ["Unicode-3.0"] },
     # Public-domain dedication; const-random's compile-time hash, reached through
     # parquet's ahash on targets without OS randomness at build time.
@@ -59,8 +59,10 @@ allow-wildcard-paths = true
 multiple-versions = "deny"
 wildcards = "deny"
 # The one duplicate: two major versions of the proc-macro parser, both used only
-# at build time. syn 3 comes through serde_derive (tablekit-profile's TOML), syn 2
-# through zerocopy-derive (parquet's ahash and half), which has not moved to 3.
+# at build time. syn 3 comes through wasm-bindgen's macros (parquet's ahash and chrono, on
+# wasm targets only; tablekit-profile's TOML and its serde_derive left with tablekit
+# 0.11.0), syn 2 through zerocopy-derive (parquet's ahash and half), which has not moved
+# to 3.
 # Nothing of either reaches the binary. Drop this when zerocopy-derive takes syn 3.
 skip = [{ crate = "syn@2.0.119", reason = "zerocopy-derive (via parquet) still depends on syn 2; build-time only" }]
 

@@ -55,33 +55,23 @@ read.
 
 ## tablekit follow-ups
 
-Parquet output came from `tablekit-parquet` 0.8.0 (tablekit 0.8.1); since 5.13.0 the
-vendored copy is tablekit 0.9.0, the tag the typed `TIME_STAMP` needed. It is vendored
-with the CSV writer (`L3-RS-002`, `L3-RS-022`), with the conditions the CSV met: the CSV
-decode unchanged, memory bounded by a row group, the file identical at every `--threads`
-count. What tablekit could change, to raise there rather than here:
+Parquet output came from `tablekit-parquet` 0.8.0 (tablekit 0.8.1) in 5.12.0. Since then
+tablekit has shipped what this section asked of it, and aero1553 vendors tablekit 0.12.0
+with its Parquet output byte for byte unchanged. Two of the new capabilities are not used
+yet:
 
-1. **Encoding speed.** Writing Parquet costs about 2.5x the CSV decode on the golden
-   `a-large` recording (0.43 s against 0.17 s, 4-CPU x86). About half the time is
-   tablekit's `write_column` and the parquet crate's encoders, one column after another:
-   `write_column` builds a definition-level vector and a converted value vector per
-   column, and copies each text value into a `ByteArray` of its own. Encoding a row
-   group's columns in parallel, and borrowing text instead of copying it, would let
-   aero1553 use more than one encoding thread per file. *Targeted for tablekit 0.10.0.*
-2. **`ParquetWriter::finish` should return the writer**, as `CsvWriter::finish` does.
-   aero1553 works around it by handing tablekit `&mut AtomicCsvFile`, so it keeps the
-   final flush and the commit (`L2-WRT-024`), but every other caller loses `W`.
-   *Targeted for tablekit 0.10.0.*
-3. **Compile the built-in profile at build time, or make `tablekit-profile` optional.**
-   `ParquetWriter::new` parses the built-in TOML at run time, which brings `serde`,
-   `serde_derive`, `toml` 0.7 and `toml_edit` 0.19 into every Parquet writer -- and with
-   them the second `syn` that `rust/deny.toml` has to skip. *Targeted for tablekit 0.11.0,
-   as built-in profiles written in Rust.*
-4. **Row groups by size, not by row count**, on tablekit's roadmap. aero1553 bounds
-   them by count (`--parquet-row-group-rows`), which is a fine memory cap but a coarse
-   size target. *Targeted for tablekit 0.12.0, as an opt-in target in uncompressed bytes.*
-5. **A licence** (even a proprietary one) in tablekit's `Cargo.toml`, so dependents'
-   licence gates can name it; aero1553's ignores unpublished crates today.
+1. **Column workers** (tablekit 0.10.0, `ParquetWriter::with_column_workers`): encode a
+   row group's columns on several threads. aero1553 encodes each file on one thread
+   beside the decode (`--threads` above 0). With tablekit 0.12.0, writing Parquet takes
+   about 1.3x the CSV decode on the golden `a-large` recording (0.334 s against 0.251 s,
+   medians of 9, 4-CPU x86; 0.357 s with tablekit 0.9.0), so this is the next speed step;
+   it needs a plan for how it shares `--threads`.
+2. **Row groups by size** (tablekit 0.12.0, `RowGroupSizer`): cut a row group at an
+   uncompressed-byte estimate rather than at `--parquet-row-group-rows`. It needs a plan
+   for the flag, its default and how it combines with the row cap.
+
+Still open upstream: **a licence** (even a proprietary one) in tablekit's `Cargo.toml`,
+so dependents' licence gates can name it; aero1553's ignores unpublished crates today.
 
 ## Data-word decoder (next feature)
 

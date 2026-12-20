@@ -19,6 +19,18 @@ shared behavior) holds at any compatible version pair. See
 
 ## [Unreleased]
 
+### Changed
+
+- **tablekit 0.12.0** (`L3-RS-002`, `L3-RS-022`), vendored in place of 0.9.0. Parquet
+  output is byte for byte what 5.13.0 wrote: 144 cases (nine decodes -- single file,
+  merge, `--separate-errors` with a filter, each `TIME_STAMP` kind -- under every codec,
+  `--threads` 0 and 2, and two row-group sizes) compared equal, exit codes included.
+  tablekit's built-in profile is now Rust code, so `serde`, `serde_derive`, `toml`,
+  `toml_edit`, `winnow` and `indexmap` leave the build, and the release binary is 227 KB
+  smaller. Parquet encoding reuses its scratch buffers: the golden `a-large` recording
+  writes in 0.334 s against 0.357 s (medians of 9, 4-CPU x86). CSV output is unchanged.
+  `scripts/vendor-tablekit.py` no longer copies `build.rs`, which tablekit 0.11.0 removed.
+
 ### Documentation
 
 - **`docs/ROADMAP.md`'s tablekit follow-ups** name the vendored tablekit (0.9.0 since

@@ -326,7 +326,9 @@ enum Job {
 enum Encoder<'s, W: Write + Send> {
     /// The calling thread's encoder, before its writer has opened.
     Unopened(W),
-    Here(ParquetWriter<W>),
+    /// Boxed: tablekit's writer keeps its conversion scratch inline (since tablekit 0.10.0),
+    /// and the enum would otherwise be its size in every state.
+    Here(Box<ParquetWriter<W>>),
     Thread {
         /// Jobs for the thread. Bounded at one waiting, so memory stays at about three row
         /// groups: one gathering, one waiting, one being encoded.
@@ -451,7 +453,7 @@ impl<'s, W: Write + Send + 's> Sink<'s, W> {
                     header.metadata,
                 )
                 .map_err(|e| table_error(&self.destination, e))?;
-                self.encoder = Some(Encoder::Here(writer));
+                self.encoder = Some(Encoder::Here(Box::new(writer)));
             }
             Some(Encoder::Thread { jobs, thread }) => {
                 let sent = jobs.send(Job::Open(header)).is_ok();
@@ -499,7 +501,7 @@ impl<'s, W: Write + Send + 's> Sink<'s, W> {
     /// encoded the last one, or the error that stopped it.
     fn take_writer(&mut self) -> MieResult<ParquetWriter<W>> {
         match self.encoder.take() {
-            Some(Encoder::Here(writer)) => Ok(writer),
+            Some(Encoder::Here(writer)) => Ok(*writer),
             Some(Encoder::Thread { jobs, thread }) => {
                 drop(jobs);
                 match thread.join() {
