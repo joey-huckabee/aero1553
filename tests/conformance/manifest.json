@@ -1992,6 +1992,139 @@
       "name": "data-after-terminator-short-tail",
       "input": "inputs/data-after-terminator-short-tail.hex",
       "expected": "expected/data-after-terminator-short-tail.csv"
+    },
+    {
+      "name": "sql-impala-timestamp",
+      "mode": "sql",
+      "input": "inputs/basic-multi-record.hex",
+      "subcommand_args": [
+        "--time-stamp",
+        "timestamp"
+      ],
+      "expected": "expected/sql-impala-timestamp.sql"
+    },
+    {
+      "name": "sql-impala-count",
+      "mode": "sql",
+      "input": "inputs/basic-multi-record.hex",
+      "subcommand_args": [
+        "--profile",
+        "impala",
+        "--time-stamp",
+        "count",
+        "--table",
+        "bus_a",
+        "--schema",
+        "flight_7",
+        "--location",
+        "hdfs:///data/mil1553/bus_a"
+      ],
+      "expected": "expected/sql-impala-count.sql"
+    },
+    {
+      "name": "sql-iceberg-timestamp",
+      "mode": "sql",
+      "input": "inputs/basic-multi-record.hex",
+      "subcommand_args": [
+        "--profile=iceberg",
+        "--time-stamp=timestamp",
+        "--location",
+        "s3://lake/mil1553/records"
+      ],
+      "expected": "expected/sql-iceberg-timestamp.sql"
+    },
+    {
+      "name": "sql-iceberg-count",
+      "mode": "sql",
+      "input": "inputs/basic-multi-record.hex",
+      "subcommand_args": [
+        "--profile",
+        "iceberg",
+        "--time-stamp",
+        "count",
+        "--catalog",
+        "lake",
+        "--schema",
+        "Flight_7",
+        "--table",
+        "Bus_A"
+      ],
+      "expected": "expected/sql-iceberg-count.sql"
+    },
+    {
+      "name": "sql-profile-from-config",
+      "mode": "sql",
+      "input": "inputs/basic-multi-record.hex",
+      "config": "configs/parquet-profile-iceberg.toml",
+      "subcommand_args": [
+        "--time-stamp",
+        "timestamp",
+        "--location",
+        "s3://lake/mil1553/records"
+      ],
+      "expected": "expected/sql-iceberg-timestamp.sql"
+    },
+    {
+      "name": "sql-requires-time-stamp",
+      "mode": "sql",
+      "input": "inputs/basic-multi-record.hex",
+      "subcommand_args": [
+        "--profile",
+        "iceberg"
+      ],
+      "expected_exit": 4,
+      "expected_stderr_contains": "sql requires --time-stamp: timestamp, count"
+    },
+    {
+      "name": "sql-unknown-profile",
+      "mode": "sql",
+      "input": "inputs/basic-multi-record.hex",
+      "subcommand_args": [
+        "--profile",
+        "hive",
+        "--time-stamp",
+        "count"
+      ],
+      "expected_exit": 4,
+      "expected_stderr_contains": "invalid --profile: \"hive\"; valid: impala, iceberg"
+    },
+    {
+      "name": "sql-catalog-needs-iceberg",
+      "mode": "sql",
+      "input": "inputs/basic-multi-record.hex",
+      "subcommand_args": [
+        "--time-stamp",
+        "count",
+        "--catalog",
+        "lake"
+      ],
+      "expected_exit": 4,
+      "expected_stderr_contains": "--catalog names a Trino catalog, which only --profile iceberg has"
+    },
+    {
+      "name": "sql-refuses-a-quote-in-the-location",
+      "mode": "sql",
+      "input": "inputs/basic-multi-record.hex",
+      "subcommand_args": [
+        "--time-stamp",
+        "count",
+        "--location",
+        "s3://lake/it's"
+      ],
+      "expected_exit": 4,
+      "expected_stderr_contains": "invalid --location"
+    },
+    {
+      "name": "parquet-profile-unknown-is-usage",
+      "input": "inputs/basic-multi-record.hex",
+      "args": [
+        "--format",
+        "parquet",
+        "--parquet-profile",
+        "delta"
+      ],
+      "expected_exit": 4,
+      "expected_stderr_contains": "invalid --parquet-profile: \"delta\"; valid: impala, iceberg"
     }
   ]
 }

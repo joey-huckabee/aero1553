@@ -34,7 +34,9 @@ use crate::sync::DEFAULT_LOOKAHEAD_RECORDS;
 use crate::text::{escape_bytes, quote, trim_ascii_blank};
 #[cfg(doc)]
 use crate::writer::default_threads;
-use crate::writer::{DEFAULT_PARQUET_ROW_GROUP_ROWS, ParquetCompression, THREADS_MAX, THREADS_MIN};
+use crate::writer::{
+    DEFAULT_PARQUET_ROW_GROUP_ROWS, ParquetCompression, ParquetProfile, THREADS_MAX, THREADS_MIN,
+};
 
 /// L2-DEC-015 valid range for `decode.detect_records`. Values outside
 /// this range are rejected at config-load time with a clear error.
@@ -176,6 +178,10 @@ pub struct DecoderConfig {
     /// Default [`DEFAULT_PARQUET_ROW_GROUP_ROWS`]. Set via `output.parquet_row_group_rows`
     /// in TOML or `--parquet-row-group-rows` on the CLI; no effect on CSV output.
     pub parquet_row_group_rows: usize,
+    /// L2-WRT-031: the table a Parquet output is typed for. Default impala. Set via
+    /// `output.parquet_profile` in TOML or `--parquet-profile` on the CLI; no effect on CSV
+    /// output.
+    pub parquet_profile: ParquetProfile,
 }
 
 impl Default for DecoderConfig {
@@ -209,6 +215,7 @@ impl Default for DecoderConfig {
             threads: None,
             parquet_compression: ParquetCompression::Zstd,
             parquet_row_group_rows: DEFAULT_PARQUET_ROW_GROUP_ROWS,
+            parquet_profile: ParquetProfile::Impala,
         }
     }
 }
@@ -249,6 +256,7 @@ pub struct ConfigOverrides {
     pub threads: Option<usize>,
     pub parquet_compression: Option<ParquetCompression>,
     pub parquet_row_group_rows: Option<usize>,
+    pub parquet_profile: Option<ParquetProfile>,
 
     pub exclude_types: Vec<u8>,
     pub exclude_rts: Vec<u8>,
@@ -308,6 +316,7 @@ impl DecoderConfig {
             delta_scope,
             parquet_compression,
             parquet_row_group_rows,
+            parquet_profile,
         );
 
         // Stored as `Option<f64>`, so the value is re-wrapped rather than copied.
@@ -666,6 +675,16 @@ fn apply_output_section(toml: &TomlDoc, cfg: &mut DecoderConfig) -> Result<(), C
             ))
         })?;
     }
+    // L2-WRT-031: the table a Parquet output is typed for.
+    if let Some(name) = toml.get_string("output", "parquet_profile")? {
+        cfg.parquet_profile = ParquetProfile::from_name(name).ok_or_else(|| {
+            ConfigError(format!(
+                "Invalid output.parquet_profile: {}. Valid: {}",
+                quote(name),
+                ParquetProfile::names()
+            ))
+        })?;
+    }
     // At least 1, and no upper limit: a large group costs memory the operator chose.
     if let Some(n) = toml.get_int("output", "parquet_row_group_rows")? {
         match usize::try_from(n) {
@@ -863,6 +882,7 @@ fn is_known_shared_key(section: &str, key: &str) -> bool {
             | ("output", "threads")
             | ("output", "parquet_compression")
             | ("output", "parquet_row_group_rows")
+            | ("output", "parquet_profile")
             | ("mux", "enabled")
             | ("mux", "delimiter")
             | ("mux", "field")
@@ -2323,6 +2343,35 @@ exclude_types = ["UNICORN"]
         assert!(is_known_shared_key("output", "threads"));
         let unset = parse_into_config("[output]\nno_clobber = true\n").unwrap();
         assert_eq!(unset.threads, None);
+    }
+
+    /// `output.parquet_profile` takes every name, and refuses anything else naming the key
+    /// and the choices; unset is impala. A CLI override replaces it.
+    /// Requirements: L2-WRT-031, L2-CFG-010
+    #[test]
+    fn parses_parquet_profile() {
+        assert_eq!(
+            DecoderConfig::default().parquet_profile,
+            ParquetProfile::Impala
+        );
+        for p in ParquetProfile::ALL {
+            let text = format!("[output]\nparquet_profile = \"{}\"\n", p.as_str());
+            assert_eq!(parse_into_config(&text).unwrap().parquet_profile, p);
+        }
+        assert!(is_known_shared_key("output", "parquet_profile"));
+        for bad in ["\"Impala\"", "\"hive\"", "1"] {
+            let err =
+                parse_into_config(&format!("[output]\nparquet_profile = {bad}\n")).unwrap_err();
+            assert!(err.0.contains("parquet_profile"), "{bad}: {:?}", err.0);
+        }
+        let cfg = parse_into_config("[output]\nparquet_profile = \"iceberg\"\n").unwrap();
+        let kept = cfg.clone().with_overrides(ConfigOverrides::default());
+        assert_eq!(kept.parquet_profile, ParquetProfile::Iceberg);
+        let replaced = cfg.with_overrides(ConfigOverrides {
+            parquet_profile: Some(ParquetProfile::Impala),
+            ..ConfigOverrides::default()
+        });
+        assert_eq!(replaced.parquet_profile, ParquetProfile::Impala);
     }
 
     /// `output.parquet_compression` takes every name, and refuses anything else naming the

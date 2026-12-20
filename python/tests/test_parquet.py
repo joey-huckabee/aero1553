@@ -99,6 +99,8 @@ class TimeContext:
     tick_rate_hz: float | None = None
     # A freerun recording's `doy` text looks like a locked one's; the caller says which.
     freerun: bool = False
+    # L2-WRT-031: the table the file is typed for.
+    profile: str = "impala"
 
     @classmethod
     def of(cls, argv: list[str]) -> TimeContext:
@@ -124,6 +126,9 @@ class TimeContext:
             ctx.anchor = output.get("time_anchor")
             rate = decode.get("standard_tick_rate_hz")
             ctx.tick_rate_hz = None if rate is None else float(rate)
+            ctx.profile = output.get("parquet_profile", ctx.profile)
+        if "--parquet-profile" in flags:
+            ctx.profile = flags["--parquet-profile"]
         if "--output-time-format" in flags:
             ctx.csv_format = flags["--output-time-format"].strip().lower()
         if "--year" in flags:
@@ -256,7 +261,10 @@ METADATA_KEYS = [
     "aero1553.utc_offset",
     "aero1553.time_anchor",
     "aero1553.standard_tick_rate_hz",
+    "aero1553.parquet_profile",
 ]
+#: L2-WRT-031: each --parquet-profile name and the tablekit profile it writes.
+PROFILE_IDS = {"impala": "cloudera-impala-hive-v1", "iceberg": "iceberg-lakehouse-v1"}
 
 
 def _offset_text(minutes: int) -> str:
@@ -282,11 +290,17 @@ def _check_metadata(path: Path, ctx: TimeContext, kind: str) -> None:
     assert meta["aero1553.time_anchor"] == (ctx.anchor or "")
     rate = meta["aero1553.standard_tick_rate_hz"]
     assert (float(rate) if rate else None) == ctx.tick_rate_hz
+    assert meta["aero1553.parquet_profile"] == PROFILE_IDS[ctx.profile]
 
 
-def _check_schema(table: pa.Table, path: Path, kind: str) -> None:
-    """The types L2-WRT-029 clause 1 and L2-WRT-030 clause 1 name, every column nullable."""
-    for field in table.schema:
+def _check_schema(table: pa.Table, path: Path, kind: str, profile: str = "impala") -> None:
+    """The types L2-WRT-029 clause 1 and L2-WRT-030 clause 1 name, every column nullable;
+    under the Iceberg profile (L2-WRT-031) every integer a plain 32- or 64-bit one and each
+    column numbered by its position, 1 to 46."""
+    iceberg = profile == "iceberg"
+    for position, field in enumerate(table.schema, start=1):
+        ids = (field.metadata or {}).get(b"PARQUET:field_id")
+        assert ids == (str(position).encode() if iceberg else None), (path.name, field.name)
         assert field.nullable, f"{path.name}: {field.name} is not nullable"
         if field.name == "TIME_STAMP":
             timestamp = kind.startswith("timestamp-")
@@ -294,14 +308,19 @@ def _check_schema(table: pa.Table, path: Path, kind: str) -> None:
         elif field.name in WORDS:
             want = pa.int32()
         elif field.name in INT16:
-            want = pa.int16()
+            want = pa.int32() if iceberg else pa.int16()
         elif field.name in DOUBLE:
             want = pa.float64()
         else:
             want = pa.string()
         assert field.type == want, f"{path.name}: {field.name} is {field.type}, not {want}"
-    metadata = pq.ParquetFile(path).metadata
-    assert metadata.created_by.startswith("tablekit "), metadata.created_by
+    parquet = pq.ParquetFile(path)
+    if iceberg:
+        # Plain INT32 / INT64, not INT32 annotated as a narrower integer.
+        for column in parquet.schema:
+            if column.physical_type in ("INT32", "INT64") and column.name != "TIME_STAMP":
+                assert column.logical_type.type == "NONE", (path.name, column.name)
+    assert parquet.metadata.created_by.startswith("tablekit "), parquet.metadata.created_by
 
 
 def assert_same_table(
@@ -323,7 +342,7 @@ def assert_same_table(
         # emptied still states; only an empty recording leaves it empty.
         raw = pq.ParquetFile(parquet_path).metadata.metadata or {}
         kind = raw.get(b"aero1553.time_stamp", b"").decode()
-    _check_schema(table, parquet_path, kind)
+    _check_schema(table, parquet_path, kind, ctx.profile)
     _check_metadata(parquet_path, ctx, kind)
     assert table.column_names == header
     assert table.num_rows == len(body), (parquet_path.name, table.num_rows, len(body))
@@ -345,13 +364,15 @@ def _outputs(directory: Path, inputs: set[str]) -> list[str]:
     return sorted(p.name for p in directory.iterdir() if p.name not in inputs)
 
 
-def _decode_both(directory: Path, argv: list[str], output: Path, inputs: set[str]) -> int:
-    """Run `argv` (whose `-o` is `output`, a .csv) as is and again to Parquet; both must
-    exit alike and leave the same files, extension apart."""
+def _decode_both(
+    directory: Path, argv: list[str], output: Path, inputs: set[str], extra: tuple[str, ...] = ()
+) -> int:
+    """Run `argv` (whose `-o` is `output`, a .csv) as is and again to Parquet, with `extra`
+    Parquet flags; both must exit alike and leave the same files, extension apart."""
     as_parquet = [str(output.with_suffix(".parquet")) if a == str(output) else a for a in argv]
     # Right after the subcommand: a case may end its options with `--`.
     at = as_parquet.index("decode") + 1
-    as_parquet[at:at] = ["--format", "parquet"]
+    as_parquet[at:at] = ["--format", "parquet", *extra]
     code = main(argv)
     assert main(as_parquet) == code
     names = _outputs(directory, inputs)
@@ -388,19 +409,26 @@ def _file_cases() -> list[dict[str, Any]]:
 
 @pytest.mark.requirement("L1-OUT-005")
 @pytest.mark.requirement("L2-WRT-029")
+@pytest.mark.requirement("L2-WRT-031")
+@pytest.mark.parametrize("profile", ["impala", "iceberg"])
 @pytest.mark.parametrize("case", _file_cases(), ids=lambda c: c["name"])
-def test_every_conformance_decode_is_the_csv(tmp_path: Path, case: dict[str, Any]) -> None:
-    """Each conformance decode, its flags and config included, as CSV and as Parquet."""
+def test_every_conformance_decode_is_the_csv(
+    tmp_path: Path, case: dict[str, Any], profile: str
+) -> None:
+    """Each conformance decode, its flags and config included, as CSV and as Parquet under
+    each profile: the profile changes the types, never a value."""
     sources = _materialize(tmp_path, case)
     output = tmp_path / case.get("output_name", "out.csv")
     if output.suffix != ".csv":
         output = output.with_suffix(".csv")
     argv = _command(case, sources, output)
-    assert _decode_both(tmp_path, argv, output, {s.name for s in sources}) == 0
+    extra = ("--parquet-profile", profile)
+    assert _decode_both(tmp_path, argv, output, {s.name for s in sources}, extra) == 0
     pairs = _pairs(tmp_path)
     assert pairs, "the decode wrote nothing"
+    ctx = TimeContext.of([*argv, *extra])
     for parquet_path, csv_path in pairs:
-        assert_same_table(parquet_path, csv_path, TimeContext.of(argv))
+        assert_same_table(parquet_path, csv_path, ctx)
 
 
 @pytest.fixture(scope="module")
@@ -421,6 +449,9 @@ GOLDEN_OPTIONS = {
     # No effect on the CSV; the Parquet must still be the CSV under each.
     "zstd": ["--parquet-compression", "zstd"],
     "small-row-groups": ["--parquet-row-group-rows", "100", "--parquet-compression", "none"],
+    # L2-WRT-031: the Iceberg profile types the columns differently and holds the same values.
+    "iceberg": ["--parquet-profile", "iceberg"],
+    "iceberg-year": ["--parquet-profile", "iceberg", "--year", "2024", "--separate-errors"],
     # L2-WRT-030: what TIME_STAMP holds. A year makes a calendar-locked recording's a UTC
     # instant (the CSV stays `doy`); an anchor makes a freerun or Standard one's an instant.
     "year": ["--year", "2024"],

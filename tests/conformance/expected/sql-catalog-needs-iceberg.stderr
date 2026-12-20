@@ -1,0 +1,3 @@
+ERROR [aero1553::cli] --catalog names a Trino catalog, which only --profile iceberg has
+Error: --catalog names a Trino catalog, which only --profile iceberg has
+Run 'aero1553 --help' for usage.

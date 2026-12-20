@@ -22,12 +22,12 @@ use std::sync::mpsc;
 use std::thread::{self, ScopedJoinHandle};
 
 use tablekit::{Batch, Column, DataType, Field, TableError, Text, Values};
-use tablekit_parquet::{ParquetOptions, ParquetWriter};
+use tablekit_parquet::{ParquetOptions, ParquetProfileOptions, ParquetWriter, Profile};
 
 use super::{
-    AtomicCsvFile, ParquetCompression, ParquetSettings, SplitCommit, WriteOptions, WriteOutcome,
-    commit_single_output, commit_split_outputs, error_path_for, output_fields, partial_or_fail,
-    preflight_output,
+    AtomicCsvFile, ParquetCompression, ParquetProfile, ParquetSettings, SplitCommit, WriteOptions,
+    WriteOutcome, commit_single_output, commit_split_outputs, error_path_for, output_fields,
+    partial_or_fail, preflight_output,
 };
 use crate::error::{MieError, MieResult};
 use crate::models::{Direction, MAX_DATA_WORDS, MieMessage, Timestamp};
@@ -36,7 +36,7 @@ use crate::timebase::{Clock, TimeStampKind};
 /// The Parquet file's 46 columns: the CSV's ([`output_fields`]), with `TIME_STAMP` a number
 /// rather than text (L2-WRT-030) -- a UTC timestamp when `timestamp`, a plain integer
 /// otherwise.
-fn parquet_fields(timestamp: bool) -> Vec<Field> {
+pub(crate) fn parquet_fields(timestamp: bool) -> Vec<Field> {
     let mut fields = output_fields();
     fields[0].data_type = if timestamp {
         DataType::TimestampMicrosUtc
@@ -60,8 +60,9 @@ fn time_value(clock: &mut Clock<'_>, msg: &MieMessage) -> MieResult<i64> {
 /// The header a file of this output opens with: the `TIME_STAMP` type its kind calls for,
 /// and the footer metadata stating the kind and the settings behind it (L2-WRT-030
 /// clauses 1 and 2). Every key is always written; a setting not given is empty, and so is
-/// the kind of a file no record reached.
-fn header(clock: &Clock<'_>) -> Header {
+/// the kind of a file no record reached. `aero1553.parquet_profile` names the tablekit
+/// profile that typed the columns (L2-WRT-031).
+fn header(clock: &Clock<'_>, profile: &Profile) -> Header {
     let kind = clock.kind();
     let timestamp = kind.is_some_and(TimeStampKind::is_timestamp);
     let s = clock.settings();
@@ -90,6 +91,7 @@ fn header(clock: &Clock<'_>) -> Header {
             s.standard_tick_rate_hz
                 .map_or_else(String::new, |hz| hz.to_string()),
         ),
+        ("aero1553.parquet_profile", profile.id().to_owned()),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_owned(), value))
@@ -347,6 +349,8 @@ struct Sink<'s, W: Write + Send> {
     written: u64,
     destination: String,
     options: ParquetOptions,
+    /// The tablekit profile that types the columns (L2-WRT-031).
+    profile: &'static Profile,
     /// Whether the writer has been opened (sent its [`Header`]).
     opened: bool,
     /// The opened header's [`Header::timestamp`].
@@ -366,6 +370,30 @@ fn table_options(settings: &ParquetSettings) -> ParquetOptions {
     }
 }
 
+/// tablekit's built-in profile for `profile`; the `sql` subcommand types its columns with
+/// the same one. Both are built in, so the lookup cannot miss;
+/// a test pins that, and the default stands in rather than a panic.
+pub(crate) fn table_profile(profile: ParquetProfile) -> &'static Profile {
+    Profile::lookup(profile.id()).unwrap_or_else(Profile::builtin)
+}
+
+/// A writer for `out` that opens with `header`, typed by `profile`: field IDs in column
+/// order when the profile numbers its fields.
+fn open_writer<W: Write + Send>(
+    out: W,
+    header: Header,
+    options: &ParquetOptions,
+    profile: &Profile,
+) -> Result<ParquetWriter<W>, TableError> {
+    ParquetWriter::new_with_target(
+        out,
+        header.fields,
+        options,
+        profile,
+        ParquetProfileOptions::default().with_metadata(header.metadata),
+    )
+}
+
 impl<'s, W: Write + Send + 's> Sink<'s, W> {
     /// A sink writing to `out`, encoding on a thread of its own when `scope` is given.
     fn new<'e>(
@@ -375,6 +403,7 @@ impl<'s, W: Write + Send + 's> Sink<'s, W> {
         scope: Option<&'s thread::Scope<'s, 'e>>,
     ) -> Self {
         let options = table_options(settings);
+        let profile = table_profile(settings.profile);
         let encoder = match scope {
             None => Encoder::Unopened(out),
             Some(scope) => {
@@ -387,12 +416,8 @@ impl<'s, W: Write + Send + 's> Sink<'s, W> {
                         match job {
                             Job::Open(header) => {
                                 if let Some(out) = out.take() {
-                                    writer = Some(ParquetWriter::new_with_metadata(
-                                        out,
-                                        header.fields,
-                                        &thread_options,
-                                        header.metadata,
-                                    )?);
+                                    writer =
+                                        Some(open_writer(out, header, &thread_options, profile)?);
                                 }
                             }
                             Job::Group(batch) => {
@@ -416,6 +441,7 @@ impl<'s, W: Write + Send + 's> Sink<'s, W> {
             written: 0,
             destination,
             options,
+            profile,
             opened: false,
             timestamp: false,
         }
@@ -442,17 +468,12 @@ impl<'s, W: Write + Send + 's> Sink<'s, W> {
             return Ok(());
         }
         self.opened = true;
-        let header = header(clock);
+        let header = header(clock, self.profile);
         self.timestamp = header.timestamp;
         match self.encoder.take() {
             Some(Encoder::Unopened(out)) => {
-                let writer = ParquetWriter::new_with_metadata(
-                    out,
-                    header.fields,
-                    &self.options,
-                    header.metadata,
-                )
-                .map_err(|e| table_error(&self.destination, e))?;
+                let writer = open_writer(out, header, &self.options, self.profile)
+                    .map_err(|e| table_error(&self.destination, e))?;
                 self.encoder = Some(Encoder::Here(Box::new(writer)));
             }
             Some(Encoder::Thread { jobs, thread }) => {

@@ -86,12 +86,14 @@ FIELD_TYPES: dict[str, type | tuple[type, ...]] = {
     # to exercise anything positional -- `--` in particular.
     "subcommand_args": list,
 }
-ALLOWED_MODES: frozenset[str] = frozenset({"decode", "count", "dump"})
+ALLOWED_MODES: frozenset[str] = frozenset({"decode", "count", "dump", "sql"})
 # Modes whose payload is stdout rather than a written file. `dump` joined them
 # once its report was made identical across the implementations: until then the
 # three differed in their rule and arrow characters, and Python emitted CRLF on
 # Windows, so there was no shared artifact to oracle against.
-_STDOUT_MODES: frozenset[str] = frozenset({"count", "dump"})
+# `sql` prints a statement and reads no recording: its case still names an input,
+# which the runner materializes and checks is untouched, but never passes it.
+_STDOUT_MODES: frozenset[str] = frozenset({"count", "dump", "sql"})
 
 
 def validate_case_schema(case: Any, index: int) -> None:
@@ -500,7 +502,9 @@ def _build_command(
     # Before the subcommand, which is what makes these GLOBAL.
     command += case.get("global_args", [])
     mode = case.get("mode", "decode")
-    if mode in _STDOUT_MODES:
+    if mode == "sql":
+        command += ["sql", *case.get("subcommand_args", [])]
+    elif mode in _STDOUT_MODES:
         # `count` and `dump` write their result to stdout and take exactly one
         # input, so there is no -o and no second positional.
         command += [mode, *case.get("subcommand_args", []), str(sources[0])]

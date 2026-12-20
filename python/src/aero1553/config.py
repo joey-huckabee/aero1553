@@ -284,6 +284,10 @@ class DecoderConfig:
     #: (memory grows with it). Set via ``output.parquet_row_group_rows`` or
     #: ``--parquet-row-group-rows``. No effect on CSV.
     parquet_row_group_rows: int = _native.DEFAULT_PARQUET_ROW_GROUP_ROWS
+    #: L2-WRT-031: the table a Parquet output is typed for: ``impala`` (the
+    #: default) or ``iceberg``. Set via ``output.parquet_profile`` or
+    #: ``--parquet-profile``. No effect on CSV.
+    parquet_profile: str = "impala"
 
     def with_overrides(self, **kwargs: Any) -> DecoderConfig:
         """Return a new config with specified fields overridden.
@@ -325,6 +329,7 @@ class DecoderConfig:
             threads=self._override_present(kwargs, "threads"),
             parquet_compression=self._override_present(kwargs, "parquet_compression"),
             parquet_row_group_rows=self._override_present(kwargs, "parquet_row_group_rows"),
+            parquet_profile=self._override_present(kwargs, "parquet_profile"),
         )
         # L2-WRT-028: like --mux-value, a fixed-value override turns MUX on,
         # over a configured enabled = false.

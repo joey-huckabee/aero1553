@@ -3355,3 +3355,52 @@ fn stdout_write_failure_is_a_runtime_error_for_count_and_help() {
         assert!(!stderr.contains("panicked"), "{args:?} panicked: {stderr}");
     }
 }
+
+/// Requirements: L2-CLI-026, L2-WRT-017, L2-WRT-023
+///
+/// `sql -o FILE` writes exactly what it prints, through a temp file renamed into place, and
+/// `--no-clobber` refuses an existing FILE (exit 1) without touching it. A build without
+/// Parquet support refuses `sql` as a usage error, since it has no Parquet file to describe.
+#[test]
+fn sql_writes_its_file_like_decode_does() {
+    let printed = run(["sql", "--time-stamp", "count"]);
+    if !cfg!(feature = "parquet") {
+        assert_eq!(exit_code(&printed), 4);
+        let stderr = String::from_utf8_lossy(&printed.stderr);
+        assert!(
+            stderr.contains("this build has no Parquet support"),
+            "{stderr}"
+        );
+        return;
+    }
+    assert_eq!(exit_code(&printed), 0);
+    assert!(
+        printed
+            .stdout
+            .starts_with(b"-- The table for Parquet files")
+    );
+    let tmp = TempDir::new();
+    let target = tmp.path().join("records.sql");
+    let wrote = run([
+        std::ffi::OsStr::new("sql"),
+        std::ffi::OsStr::new("--time-stamp"),
+        std::ffi::OsStr::new("count"),
+        std::ffi::OsStr::new("-o"),
+        target.as_os_str(),
+    ]);
+    assert_eq!(exit_code(&wrote), 0);
+    assert!(wrote.stdout.is_empty());
+    assert_eq!(std::fs::read(&target).unwrap(), printed.stdout);
+    let refused = run([
+        std::ffi::OsStr::new("sql"),
+        std::ffi::OsStr::new("--time-stamp"),
+        std::ffi::OsStr::new("timestamp"),
+        std::ffi::OsStr::new("--output"),
+        target.as_os_str(),
+        std::ffi::OsStr::new("--no-clobber"),
+    ]);
+    assert_eq!(exit_code(&refused), 1);
+    assert_eq!(std::fs::read(&target).unwrap(), printed.stdout);
+    let left: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().collect();
+    assert_eq!(left.len(), 1, "a temp file was left behind");
+}

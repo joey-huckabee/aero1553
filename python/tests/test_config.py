@@ -1338,6 +1338,35 @@ class TestParquetKeys:
         assert (new.parquet_compression, new.parquet_row_group_rows) == ("zstd", 10**7)
 
 
+class TestParquetProfileKey:
+    """`[output] parquet_profile` (L2-WRT-031): the Rust loader's value, surfaced on the
+    Python config."""
+
+    @pytest.mark.requirement("L2-WRT-031")
+    def test_default_and_every_name(self, tmp_path: Path) -> None:
+        assert DecoderConfig().parquet_profile == "impala"
+        cfg_file = tmp_path / "c.toml"
+        cfg_file.write_text("[output]\nno_clobber = true\n")
+        assert load_config(cfg_file).parquet_profile == "impala"
+        for name in ("impala", "iceberg"):
+            cfg_file.write_text(f'[output]\nparquet_profile = "{name}"\n')
+            assert load_config(cfg_file).parquet_profile == name
+
+    @pytest.mark.requirement("L2-WRT-031", "L2-CFG-010")
+    @pytest.mark.parametrize("bad", ['"Impala"', '"hive"', "1"])
+    def test_rejects_bad_values(self, tmp_path: Path, bad: str) -> None:
+        cfg_file = tmp_path / "c.toml"
+        cfg_file.write_text(f"[output]\nparquet_profile = {bad}\n")
+        with pytest.raises(ValueError, match="parquet_profile"):
+            load_config(cfg_file)
+
+    @pytest.mark.requirement("L2-WRT-031")
+    def test_override_replaces_and_absent_override_keeps(self) -> None:
+        cfg = DecoderConfig(parquet_profile="iceberg")
+        assert cfg.with_overrides(parquet_profile=None).parquet_profile == "iceberg"
+        assert cfg.with_overrides(parquet_profile="impala").parquet_profile == "impala"
+
+
 class TestTimeAnchorKey:
     """`[output] time_anchor` (L2-WRT-030): kept as written, validated at load time."""
 

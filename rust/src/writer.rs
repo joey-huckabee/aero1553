@@ -34,9 +34,11 @@ use tablekit_csv::{
 #[cfg(feature = "parquet")]
 mod parquet;
 #[cfg(feature = "parquet")]
-pub use parquet::{write_parquet, write_parquet_split};
+pub(crate) use parquet::{
+    parquet_fields, table_profile, write_parquet_split_threaded, write_parquet_threaded,
+};
 #[cfg(feature = "parquet")]
-pub(crate) use parquet::{write_parquet_split_threaded, write_parquet_threaded};
+pub use parquet::{write_parquet, write_parquet_split};
 
 // -- Parquet settings (L2-WRT-029) ------------------------------------------
 //
@@ -87,6 +89,56 @@ impl ParquetCompression {
     }
 }
 
+/// Which table a Parquet output is written for (`--parquet-profile`,
+/// `output.parquet_profile`, L2-WRT-031): the tablekit target profile that types its columns.
+/// The rows, nulls and values are the same whichever is chosen; the column types and the
+/// field IDs differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ParquetProfile {
+    /// tablekit's `cloudera-impala-hive-v1`: Impala and Hive types (`RT` a 16-bit integer),
+    /// no field IDs. The default, and 5.13.0's only output.
+    #[default]
+    Impala,
+    /// tablekit's `iceberg-lakehouse-v1`: Iceberg types (every integer a plain `INT32` or
+    /// `INT64`), and field IDs 1 to 46 in column order.
+    Iceberg,
+}
+
+impl ParquetProfile {
+    /// Every choice, in the order the diagnostics and the help list them.
+    pub const ALL: [ParquetProfile; 2] = [Self::Impala, Self::Iceberg];
+
+    /// The name `--parquet-profile` and `output.parquet_profile` take.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Impala => "impala",
+            Self::Iceberg => "iceberg",
+        }
+    }
+
+    /// The tablekit profile ID, which the file's footer states (`aero1553.parquet_profile`).
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Impala => "cloudera-impala-hive-v1",
+            Self::Iceberg => "iceberg-lakehouse-v1",
+        }
+    }
+
+    /// The choice named `name`, exactly as [`Self::as_str`] spells it.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.as_str() == name)
+    }
+
+    /// The names, comma-separated, for a diagnostic's "valid:" list.
+    #[must_use]
+    pub fn names() -> String {
+        Self::ALL.map(Self::as_str).join(", ")
+    }
+}
+
 /// Records in one Parquet row group unless `--parquet-row-group-rows` says otherwise: the
 /// most records a Parquet output holds in memory at once (L2-WRT-029). On the golden
 /// `a-large` recording, 65,536-row groups made a file 5% larger than 131,072-row groups at the
@@ -103,6 +155,8 @@ pub struct ParquetSettings {
     pub row_group_rows: usize,
     /// What the typed `TIME_STAMP` column can know beyond the recording (L2-WRT-030).
     pub time: crate::timebase::TimeSettings,
+    /// The table the file is typed for (L2-WRT-031).
+    pub profile: ParquetProfile,
 }
 
 impl Default for ParquetSettings {
@@ -111,6 +165,7 @@ impl Default for ParquetSettings {
             compression: ParquetCompression::default(),
             row_group_rows: DEFAULT_PARQUET_ROW_GROUP_ROWS,
             time: crate::timebase::TimeSettings::default(),
+            profile: ParquetProfile::default(),
         }
     }
 }

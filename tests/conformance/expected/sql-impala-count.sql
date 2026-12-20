@@ -1,0 +1,55 @@
+-- The table for Parquet files written by aero1553 decode --format parquet
+-- --parquet-profile impala (tablekit profile cloudera-impala-hive-v1) whose TIME_STAMP is a count:
+-- the files whose aero1553.time_stamp footer key is one of irig-us-of-year, freerun-us, standard-ticks.
+CREATE EXTERNAL TABLE IF NOT EXISTS `flight_7`.`bus_a` (
+  `TIME_STAMP` BIGINT COMMENT 'record time as the count of the recording clock; its unit is named by the aero1553.time_stamp footer key of the file',
+  `RT` SMALLINT COMMENT 'remote terminal address, 0-31; null for a spurious record',
+  `MSG` STRING COMMENT 'subaddress and direction, e.g. 11R; null for a spurious record',
+  `WD01` INT COMMENT 'data word 1; null past the word count of the message',
+  `WD02` INT COMMENT 'data word 2; null past the word count of the message',
+  `WD03` INT COMMENT 'data word 3; null past the word count of the message',
+  `WD04` INT COMMENT 'data word 4; null past the word count of the message',
+  `WD05` INT COMMENT 'data word 5; null past the word count of the message',
+  `WD06` INT COMMENT 'data word 6; null past the word count of the message',
+  `WD07` INT COMMENT 'data word 7; null past the word count of the message',
+  `WD08` INT COMMENT 'data word 8; null past the word count of the message',
+  `WD09` INT COMMENT 'data word 9; null past the word count of the message',
+  `WD10` INT COMMENT 'data word 10; null past the word count of the message',
+  `WD11` INT COMMENT 'data word 11; null past the word count of the message',
+  `WD12` INT COMMENT 'data word 12; null past the word count of the message',
+  `WD13` INT COMMENT 'data word 13; null past the word count of the message',
+  `WD14` INT COMMENT 'data word 14; null past the word count of the message',
+  `WD15` INT COMMENT 'data word 15; null past the word count of the message',
+  `WD16` INT COMMENT 'data word 16; null past the word count of the message',
+  `WD17` INT COMMENT 'data word 17; null past the word count of the message',
+  `WD18` INT COMMENT 'data word 18; null past the word count of the message',
+  `WD19` INT COMMENT 'data word 19; null past the word count of the message',
+  `WD20` INT COMMENT 'data word 20; null past the word count of the message',
+  `WD21` INT COMMENT 'data word 21; null past the word count of the message',
+  `WD22` INT COMMENT 'data word 22; null past the word count of the message',
+  `WD23` INT COMMENT 'data word 23; null past the word count of the message',
+  `WD24` INT COMMENT 'data word 24; null past the word count of the message',
+  `WD25` INT COMMENT 'data word 25; null past the word count of the message',
+  `WD26` INT COMMENT 'data word 26; null past the word count of the message',
+  `WD27` INT COMMENT 'data word 27; null past the word count of the message',
+  `WD28` INT COMMENT 'data word 28; null past the word count of the message',
+  `WD29` INT COMMENT 'data word 29; null past the word count of the message',
+  `WD30` INT COMMENT 'data word 30; null past the word count of the message',
+  `WD31` INT COMMENT 'data word 31; null past the word count of the message',
+  `WD32` INT COMMENT 'data word 32; null past the word count of the message',
+  `STAT` INT COMMENT 'status word; null when the message has none',
+  `CMD` INT COMMENT 'command word; null for a spurious record',
+  `MUX` STRING COMMENT 'recorder label, from the input file name or --mux-value',
+  `TERM_NAME` STRING COMMENT 'vendor column, always null',
+  `BUS` STRING COMMENT 'bus, A or B',
+  `DELTA` DOUBLE COMMENT 'seconds since the previous message with the same RT and MSG',
+  `IM_GAP` STRING COMMENT 'vendor column, always null',
+  `RCV_GAP` STRING COMMENT 'vendor column, always null',
+  `XMT_GAP` STRING COMMENT 'vendor column, always null',
+  `ERROR` STRING COMMENT 'ERROR or SPURIOUS; null for a clean record',
+  `ERROR_CODE` INT COMMENT 'DDC or decoder-assigned error code; null for a clean record'
+)
+COMMENT 'MIL-STD-1553 records decoded by aero1553'
+STORED AS PARQUET
+LOCATION 'hdfs:///data/mil1553/bus_a'
+TBLPROPERTIES ('aero1553.parquet_profile'='cloudera-impala-hive-v1', 'aero1553.time_stamp'='count');

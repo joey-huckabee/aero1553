@@ -38,6 +38,8 @@ pub mod order;
 mod parallel;
 pub mod reader;
 mod source;
+#[cfg(feature = "parquet")]
+mod sql;
 pub mod sync;
 mod text;
 pub mod timebase;

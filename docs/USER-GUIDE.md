@@ -816,9 +816,10 @@ aero1553.year: 2024
 aero1553.utc_offset: Z
 aero1553.time_anchor:
 aero1553.standard_tick_rate_hz:
+aero1553.parquet_profile: cloudera-impala-hive-v1
 ```
 
-`created_by` names the version of tablekit's Parquet writer, not Aero1553's; the
+`created_by` names the revision of tablekit's Parquet file layout, not Aero1553's version; the
 `aero1553.*` keys below it are the footer's key-value metadata, which say what `TIME_STAMP`
 holds and the settings behind it (`pq.ParquetFile("rec.parquet").metadata.metadata`). A recording
 longer than a row group (65,536 records by default) has one row group per 65,536 records.
