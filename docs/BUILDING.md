@@ -24,8 +24,8 @@ repository and check out the release you want to build:
 ```bash
 git clone https://github.com/joey-huckabee/aero1553.git
 cd aero1553
-git checkout v5.12.0            # the release to build; or stay on main
-python3 scripts/offline-bundle.py ../aero1553-bundle --ref v5.12.0
+git checkout v5.13.0            # the release to build; or stay on main
+python3 scripts/offline-bundle.py ../aero1553-bundle --ref v5.13.0
 ```
 
 `scripts/offline-bundle.py` writes `aero1553-bundle/`, about 600 MB with both platforms:

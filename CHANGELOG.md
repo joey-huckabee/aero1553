@@ -19,6 +19,15 @@ shared behavior) holds at any compatible version pair. See
 
 ## [Unreleased]
 
+## [5.13.0] — 2026-12-20
+
+What `TIME_STAMP` means, made explicit. A Parquet file's `TIME_STAMP` is now a number -- a real
+timestamp when the decode knows the year or an anchor, otherwise the recording's own exact
+count -- and every file states which in its footer. `--time-anchor` places a freerun or Standard
+recording in time, in the Parquet file and in the CSV's `iso` / `dom` renderings alike. Breaking
+for Parquet output (new in 5.12.0) and for two Rust API structs; shipped as a 5.x minor at the
+maintainer's direction. `doy` CSV output, the default and the vendor-diffable one, is unchanged.
+
 ### Changed
 
 - **Breaking for Parquet output: `TIME_STAMP` is a number, not text** (`L1-OUT-005`,
@@ -6995,7 +7004,8 @@ Both implementations ship from the same commit at v1.0.0.
 - The CHANGELOG starts here. Earlier history exists in `git log` but is
   not retroactively documented as separate entries.
 
-[Unreleased]: https://github.com/joey-huckabee/aero1553/compare/v5.12.0...HEAD
+[Unreleased]: https://github.com/joey-huckabee/aero1553/compare/v5.13.0...HEAD
+[5.13.0]: https://github.com/joey-huckabee/aero1553/compare/v5.12.0...v5.13.0
 [5.12.0]: https://github.com/joey-huckabee/aero1553/compare/v5.11.1...v5.12.0
 [5.11.1]: https://github.com/joey-huckabee/aero1553/compare/v5.11.0...v5.11.1
 [5.11.0]: https://github.com/joey-huckabee/aero1553/compare/v5.10.1...v5.11.0
