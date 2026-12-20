@@ -653,15 +653,13 @@ fn parse_global_flags(iter: &mut ArgIter<'_>, globals: &mut GlobalArgs) -> Resul
         let a = Arg::split(peeked);
         match a.name.as_str() {
             "-h" | "--help" if a.bare() => {
-                print!("{HELP}");
-                return Err(exit_code::SUCCESS);
+                return Err(print_info(HELP));
             }
             // `--version=1` is not a version request: it declines here and is
             // returned below as the subcommand token, reporting itself as an
             // unknown command.
             s if a.bare() && is_version_flag(s) => {
-                println!("aero1553 {VERSION}");
-                return Err(exit_code::SUCCESS);
+                return Err(print_info(&format!("aero1553 {VERSION}\n")));
             }
             // POSIX end-of-options. Scoped to THIS parser: the subcommand
             // gets a fresh scan, so `-- decode rec.mie --no-mux` still honours
@@ -742,15 +740,11 @@ fn help_pending(iter: &mut ArgIter<'_>) -> bool {
 fn parse_or_help<T>(result: Result<T, ParseError>, iter: &mut ArgIter<'_>) -> Result<T, u8> {
     match result {
         Ok(c) => Ok(c),
-        Err(ParseError::HelpRequested) => {
-            print!("{HELP}");
-            Err(exit_code::SUCCESS)
-        }
+        Err(ParseError::HelpRequested) => Err(print_info(HELP)),
         Err(ParseError::Other(e)) => {
             // A pending `-h` outranks a deferred diagnostic; see `help_pending`.
             if help_pending(iter) {
-                print!("{HELP}");
-                return Err(exit_code::SUCCESS);
+                return Err(print_info(HELP));
             }
             Err(die(&e))
         }
@@ -781,8 +775,7 @@ fn parse_subcommand(cmd_token: &str, iter: &mut ArgIter<'_>) -> Result<Command, 
         // both of the other implementations.
         other => {
             if help_pending(iter) {
-                print!("{HELP}");
-                return Err(exit_code::SUCCESS);
+                return Err(print_info(HELP));
             }
             Err(die(&format!(
                 "unknown command {}; expected decode, count or dump",
@@ -2503,7 +2496,7 @@ fn run_count(globals: GlobalArgs, input: InputArg) -> Result<(), CliError> {
     // human-friendly status with path context to stderr (always emitted,
     // not gated by --log-level so an interactive operator sees it
     // without having to opt into INFO logging).
-    println!("{count}");
+    finish_stdout(write_stdout(&format!("{count}\n")), "count")?;
     if reader.empty_recording() {
         eprint_line!(
             "no records in {} (empty recording -- opens on the end-of-records terminator)",
@@ -2533,18 +2526,51 @@ fn run_dump(globals: GlobalArgs, args: DumpArgs) -> Result<(), CliError> {
     finish_dump(result)
 }
 
-/// Map a dump result to the CLI contract. A broken pipe on stdout (e.g.
-/// `dump | head`) is a clean termination and exits `0` per L2-WRT-018; any
-/// other writer error (disk full, permission denied) — now that the dump
-/// propagates them instead of swallowing them — surfaces as a runtime error.
+/// Map a dump result to the CLI contract; see [`finish_stdout`].
 fn finish_dump(result: crate::error::MieResult<()>) -> Result<(), CliError> {
+    finish_stdout(result, "dump")
+}
+
+/// Map a write to standard output to the CLI contract. A broken pipe (e.g.
+/// `dump | head`, `count | true`) is a clean termination and exits `0` per
+/// L2-WRT-018; any other writer error (disk full, permission denied) surfaces
+/// as a runtime error.
+fn finish_stdout(result: crate::error::MieResult<()>, what: &str) -> Result<(), CliError> {
     match result {
         Ok(()) => Ok(()),
         Err(e) if e.is_broken_pipe() => {
-            log_info!("dump: broken-pipe on stdout, exiting 0");
+            log_info!("{what}: broken-pipe on stdout, exiting 0");
             Ok(())
         }
         Err(e) => Err(CliError::runtime(format_mie_error(e))),
+    }
+}
+
+/// Write `text` to standard output and flush it. Unlike `print!`, which
+/// panics when the write fails, a closed pipe or a full disk comes back as a
+/// [`MieError::WriterError`] for [`finish_stdout`] to classify (L2-WRT-018).
+fn write_stdout(text: &str) -> crate::error::MieResult<()> {
+    use std::io::Write as _;
+    let mut out = std::io::stdout().lock();
+    out.write_all(text.as_bytes())
+        .and_then(|()| out.flush())
+        .map_err(|source| MieError::WriterError {
+            destination: "stdout".to_string(),
+            source,
+        })
+}
+
+/// Print help or the version, and return the exit code: `0`, also when
+/// standard output is a closed pipe (L2-WRT-018); `1`, with the error on
+/// stderr, when the write fails otherwise.
+fn print_info(text: &str) -> u8 {
+    match finish_stdout(write_stdout(text), "help") {
+        Ok(()) => exit_code::SUCCESS,
+        Err(e) => {
+            log_error!("{}", e.message);
+            eprint_line!("Error: {}", e.message);
+            e.code
+        }
     }
 }
 

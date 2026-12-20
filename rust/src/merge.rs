@@ -130,6 +130,34 @@ fn directory_has_wildcard(directory: &str) -> bool {
     directory.contains(['*', '?'])
 }
 
+/// Split a `--glob` pattern at its last separator into the directory to read
+/// and the filename pattern (L2-MRG-001 clause 1).
+///
+/// The separator is dropped from the directory -- `dir/*.mie` reads `dir` --
+/// except where it is part of the root: `/*.mie` reads `/`, and on Windows
+/// `C:\*.mie` reads `C:\`. Dropped there, `C:\` would become `C:`, which
+/// Windows reads as the current directory on drive C, not its root.
+fn split_glob(pattern: &str) -> (PathBuf, &str) {
+    let Some(i) = pattern.rfind(std::path::is_separator) else {
+        return (PathBuf::from("."), pattern);
+    };
+    // `rfind` found a separator, which is a single ASCII byte, so `i + 1` is
+    // a character boundary.
+    let with_separator = &pattern[..=i];
+    let is_root = std::path::Path::new(with_separator).components().all(|c| {
+        matches!(
+            c,
+            std::path::Component::Prefix(_) | std::path::Component::RootDir
+        )
+    });
+    let dir = if is_root {
+        with_separator
+    } else {
+        &pattern[..i]
+    };
+    (PathBuf::from(dir), &pattern[i + 1..])
+}
+
 /// Expand a single-directory glob `DIR/PATTERN` (or `PATTERN` for the current
 /// directory). PATTERN wildcards (`*`, `?`) apply to the **filename only** —
 /// no recursive `**`, no brace expansion. Returns matching regular files
@@ -162,12 +190,7 @@ pub fn expand_glob(pattern: &str) -> io::Result<Vec<PathBuf>> {
     // trailing `/.`, so `dir/*.mie/` expanded as `dir/*.mie` here while C++
     // read a directory named `*.mie` with an empty filename pattern -- as the
     // grammar says. A pattern ending in a separator matches nothing.
-    let (dir, name_pat) = match pattern.rfind(std::path::is_separator) {
-        None => (PathBuf::from("."), pattern),
-        // Rooted at the separator itself, e.g. `/recordings*.mie`.
-        Some(0) => (PathBuf::from(&pattern[..1]), &pattern[1..]),
-        Some(i) => (PathBuf::from(&pattern[..i]), &pattern[i + 1..]),
-    };
+    let (dir, name_pat) = split_glob(pattern);
     // Wildcards apply to the filename only (L2-MRG-001 clause 2). Read
     // literally, `captures/**` is a directory named `**`, and the failure to
     // open it reported "No such file or directory" -- a missing folder, when
@@ -526,7 +549,7 @@ impl<'a> MergedRecordIter<'a> {
                     next_seq[idx] = 1;
                 }
                 Some(Err(e)) => {
-                    if allow_partial {
+                    if allow_partial && partial_at_priming(&e) {
                         log_warn!(
                             "merge: input #{} ({}) could not be read; truncating it \
                              from the merge (--allow-partial): {}",
@@ -751,6 +774,17 @@ impl<'a> MergedRecordIter<'a> {
     }
 }
 
+/// Whether `--allow-partial` may leave out an input whose FIRST record failed
+/// (L2-MRG-004). An input-level failure -- unreadable, empty, not a recording,
+/// a sync loss -- qualifies. A strict record failure does not: past the first
+/// record it fails the batch (only `UnrecoverableSyncLoss` is truncated
+/// there), and a single-file decode never turns one into a `.partial`, so
+/// leaving the input out here made the verdict depend on whether the bad
+/// record came first.
+fn partial_at_priming(e: &MieError) -> bool {
+    !e.is_record_error() || e.kind() == crate::error::MieErrorKind::UnrecoverableSyncLoss
+}
+
 impl Iterator for MergedRecordIter<'_> {
     type Item = MieResult<MieMessage>;
 
@@ -941,6 +975,38 @@ mod tests {
         d.file("odd\\name.mie");
         d.file("plain.mie");
         assert_eq!(d.names("odd\\name*.mie"), vec!["odd\\name.mie".to_string()]);
+    }
+
+    /// The directory keeps its separator only where the separator is part of
+    /// the root. On Windows `C:\*.mie` once read `C:` -- the current
+    /// directory on drive C -- instead of the root of C.
+    /// Requirements: L2-MRG-001
+    #[test]
+    fn split_glob_keeps_a_root_separator() {
+        let split = |p| {
+            let (dir, name) = split_glob(p);
+            (dir.to_string_lossy().into_owned(), name)
+        };
+        assert_eq!(split("*.mie"), (".".into(), "*.mie"));
+        assert_eq!(split("dir/*.mie"), ("dir".into(), "*.mie"));
+        assert_eq!(split("a/b/c*.mie"), ("a/b".into(), "c*.mie"));
+        #[cfg(unix)]
+        {
+            assert_eq!(split("/*.mie"), ("/".into(), "*.mie"));
+            assert_eq!(split("C:\\*.mie"), (".".into(), "C:\\*.mie"));
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(split("C:\\*.mie"), ("C:\\".into(), "*.mie"));
+            assert_eq!(split("C:/*.mie"), ("C:/".into(), "*.mie"));
+            assert_eq!(split("\\\\?\\C:\\*.mie"), ("\\\\?\\C:\\".into(), "*.mie"));
+            assert_eq!(
+                split("\\\\srv\\share\\*.mie"),
+                ("\\\\srv\\share\\".into(), "*.mie")
+            );
+            assert_eq!(split("C:\\data\\*.mie"), ("C:\\data".into(), "*.mie"));
+            assert_eq!(split("\\*.mie"), ("\\".into(), "*.mie"));
+        }
     }
 
     /// The split is textual: a pattern ending in a separator names a directory

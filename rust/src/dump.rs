@@ -272,9 +272,15 @@ fn write_hex_dump_records<W: Write>(
         };
         let tw = decode_type_word(type_raw);
 
+        // The bytes the window actually holds: the file can end before the
+        // length `file_len` was taken at (it shrank, or a refill found an
+        // earlier end), and a record must be judged against what exists.
+        // `rec` reaches 128 bytes past `offset` unless the input ends first.
+        let available_end = file_len.min(offset.saturating_add(rec.len()));
+
         // Validate the record's extent; a stop reason is written inline and
         // logged (L2-CLI-013) inside the helper, so here we just break.
-        let Some(record_end) = dump_record_extent(tw, offset, file_len, out)? else {
+        let Some(record_end) = dump_record_extent(tw, offset, available_end, out)? else {
             break;
         };
         let record_bytes = record_end - offset;
@@ -674,6 +680,28 @@ mod tests {
         let s = String::from_utf8(out).unwrap();
         assert!(s.contains("!! Truncated record"));
         assert!(s.contains("72 bytes needed, 20 available"));
+    }
+
+    /// A file that shrinks after it is opened -- truncated by another
+    /// process, or found to end early by a refill -- stops the record scan
+    /// with the truncated-record note instead of slicing past what was read.
+    /// The scan once judged records against the length taken at open and
+    /// panicked indexing the short window.
+    /// Requirements: L2-CLI-013, L1-ROB-001
+    #[test]
+    fn record_dump_of_a_file_that_shrank_after_open_does_not_panic() {
+        let mut buf = vec![0x02, 0x24];
+        buf.extend_from_slice(&[0u8; 70]);
+        let f = TempFile::write(&buf);
+        let mut input = Input::open(f.path()).unwrap();
+        assert_eq!(input.len, 72, "the length is taken at open");
+        // Nothing has been read yet: the first refill sees the short file.
+        std::fs::write(f.path(), &buf[..20]).unwrap();
+        let mut out = Vec::new();
+        write_hex_dump_records(&mut input, f.path(), None, 0, &mut out).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("!! Truncated record"), "{s}");
+        assert!(s.contains("72 bytes needed, 20 available"), "{s}");
     }
 
     /// Requirements: L2-RDR-005

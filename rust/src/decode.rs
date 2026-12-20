@@ -37,19 +37,27 @@ pub fn is_terminator_type_word(raw: u16) -> bool {
 
 // ── Primitive readers ─────────────────────────────────────────────────
 
-/// Read a single little-endian `u16` at `offset`. Returns `None` if OOB.
+/// Read a single little-endian `u16` at `offset`. Returns `None` if OOB,
+/// including an `offset` so large that `offset + 2` overflows.
 #[inline]
 #[must_use]
 pub fn read_u16(data: &[u8], offset: usize) -> Option<u16> {
-    let bytes = data.get(offset..offset + 2)?;
+    let bytes = data.get(offset..offset.checked_add(2)?)?;
     Some(u16::from_le_bytes([bytes[0], bytes[1]]))
 }
 
 /// Read `count` little-endian `u16`s starting at `offset` into `out`.
-/// Returns false if OOB; on success `out[..count]` is populated.
+/// Returns false, leaving `out` untouched, if the words are not all in
+/// `data`, if `out` holds fewer than `count`, or if the range overflows;
+/// on success `out[..count]` is populated.
 pub fn read_u16_array(data: &[u8], offset: usize, count: usize, out: &mut [u16]) -> bool {
-    let needed = count * 2;
-    let Some(slice) = data.get(offset..offset + needed) else {
+    if out.len() < count {
+        return false;
+    }
+    let Some(end) = count.checked_mul(2).and_then(|n| offset.checked_add(n)) else {
+        return false;
+    };
+    let Some(slice) = data.get(offset..end) else {
         return false;
     };
     // `as_chunks` rather than `chunks_exact(2)`: the chunk type is `[u8; 2]`,
@@ -868,6 +876,29 @@ mod tests {
         let mut out = [0u16; 3];
         assert!(read_u16_array(&bytes, 0, 3, &mut out));
         assert_eq!(out, [1, 2, 3]);
+    }
+
+    /// The public readers report failure instead of panicking: an output
+    /// slice shorter than `count`, and offsets or counts so large that the
+    /// byte range overflows. A failed read leaves `out` as it was.
+    /// Requirements: L1-ROB-001
+    #[test]
+    fn readers_refuse_rather_than_panic() {
+        let bytes = [0x01, 0x00, 0x02, 0x00];
+        let mut short = [7u16; 1];
+        assert!(!read_u16_array(&bytes, 0, 2, &mut short));
+        assert_eq!(short, [7], "a refused read leaves the output untouched");
+        let mut out = [7u16; 2];
+        assert!(!read_u16_array(&bytes, usize::MAX, 1, &mut out));
+        assert!(!read_u16_array(&bytes, 1, usize::MAX, &mut out));
+        assert!(!read_u16_array(&bytes, 2, 2, &mut out), "truncated source");
+        assert_eq!(out, [7, 7]);
+        assert_eq!(read_u16(&bytes, usize::MAX), None);
+        assert_eq!(read_u16(&bytes, usize::MAX - 1), None);
+        assert!(
+            read_u16_array(&bytes, 0, 0, &mut []),
+            "an empty read succeeds"
+        );
     }
 
     /// Requirements: L2-MSG-001

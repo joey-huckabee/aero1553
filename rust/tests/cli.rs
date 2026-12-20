@@ -399,6 +399,54 @@ fn merge_allow_partial_priming_writes_dot_partial() {
 
 /// Requirements: L2-MRG-004
 ///
+/// Under `--strict --allow-partial`, a strict record failure in one merge input
+/// fails the batch wherever the bad record sits. `--allow-partial` covers an
+/// input that cannot be read or is not a recording, and a sync loss -- not a
+/// record strict mode rejects. When the bad record came first, the input used
+/// to be left out at priming and the run exited 0 with a `.partial`; second,
+/// the same record failed the run with exit 1.
+#[test]
+fn merge_strict_record_failure_fails_wherever_it_sits() {
+    let mut bad_record = errored_record();
+    bad_record[14..16].copy_from_slice(&0x0199u16.to_le_bytes()); // no such DDC code
+    for first in [true, false] {
+        let tmp = TempDir::new();
+        let mut good = one_valid_record();
+        good.extend(one_valid_record());
+        let g = tmp.write("good.mie", &good);
+        let mut bad = if first {
+            bad_record.clone()
+        } else {
+            one_valid_record()
+        };
+        bad.extend(if first {
+            one_valid_record()
+        } else {
+            bad_record.clone()
+        });
+        let b = tmp.write("bad.mie", &bad);
+        let output = tmp.path().join("merged.csv");
+
+        let out = run([
+            std::ffi::OsStr::new("decode"),
+            g.as_os_str(),
+            b.as_os_str(),
+            std::ffi::OsStr::new("-o"),
+            output.as_os_str(),
+            std::ffi::OsStr::new("--strict"),
+            std::ffi::OsStr::new("--allow-partial"),
+        ]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(exit_code(&out), 1, "bad record first={first}: {stderr}");
+        assert!(stderr.contains("0x0199"), "first={first}: {stderr}");
+        let partial = PathBuf::from(format!("{}.partial", output.display()));
+        assert!(!partial.exists(), "first={first}: no .partial");
+        assert!(!output.exists(), "first={first}: no output");
+    }
+}
+
+/// Requirements: L2-MRG-004
+///
 /// A merge where one input fails at *open* (an empty 0-byte file) under
 /// `--allow-partial` likewise writes a `.partial` and exits 0 — the per-file
 /// failure is tolerated whether it occurs at open, priming, or mid-file.
@@ -3247,4 +3295,63 @@ fn time_anchor_is_refused_where_it_cannot_apply() {
     let rate = [&standard[..], &["--standard-tick-rate-hz", "1000000"]].concat();
     let out = decode(&standard_rec, &rate);
     assert_eq!(exit_code(&out), 0, "{}", stderr(&out));
+}
+
+/// Run `args` with standard output connected to `stdout`.
+fn run_with_stdout(args: &[&std::ffi::OsStr], stdout: impl Into<std::process::Stdio>) -> Output {
+    Command::new(BIN)
+        .args(args)
+        .stdout(stdout)
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .expect("failed to spawn aero1553 binary")
+}
+
+/// Every command that writes to standard output treats a closed pipe as a
+/// clean end (L2-WRT-018): `count | true`, `--help | head -1`. `count`,
+/// `--help` and `--version` once used `println!`, which panics (exit 101)
+/// when the write fails.
+/// Requirements: L2-WRT-018
+#[test]
+fn stdout_closed_pipe_is_a_clean_exit_for_count_help_and_version() {
+    let tmp = TempDir::new();
+    let input = tmp.write("one.mie", &one_valid_record());
+    let os = std::ffi::OsStr::new;
+    let cases: [&[&std::ffi::OsStr]; 4] = [
+        &[os("count"), input.as_os_str()],
+        &[os("--help")],
+        &[os("--version")],
+        &[os("decode"), os("--help")],
+    ];
+    for args in cases {
+        let (reader, writer) = std::io::pipe().expect("create a pipe");
+        drop(reader);
+        let out = run_with_stdout(args, writer);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(exit_code(&out), 0, "{args:?} into a closed pipe: {stderr}");
+        assert!(!stderr.contains("panicked"), "{args:?} panicked: {stderr}");
+    }
+}
+
+/// Any other failure to write standard output is a runtime error (exit 1),
+/// reported, not a panic.
+/// Requirements: L2-WRT-018
+#[cfg(target_os = "linux")]
+#[test]
+fn stdout_write_failure_is_a_runtime_error_for_count_and_help() {
+    let tmp = TempDir::new();
+    let input = tmp.write("one.mie", &one_valid_record());
+    let os = std::ffi::OsStr::new;
+    let cases: [&[&std::ffi::OsStr]; 2] = [&[os("count"), input.as_os_str()], &[os("--help")]];
+    for args in cases {
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .expect("open /dev/full");
+        let out = run_with_stdout(args, full);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(exit_code(&out), 1, "{args:?} into /dev/full: {stderr}");
+        assert!(stderr.contains("Error:"), "{args:?}: {stderr}");
+        assert!(!stderr.contains("panicked"), "{args:?} panicked: {stderr}");
+    }
 }
