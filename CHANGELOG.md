@@ -19,6 +19,41 @@ shared behavior) holds at any compatible version pair. See
 
 ## [Unreleased]
 
+### Fixed
+
+Seven defects found by a source review of 5.13.0, each reproduced by a test
+that fails without its fix.
+
+- **`count`, `--help` and `--version` panicked on a closed standard output**
+  (`L2-WRT-018`). `aero1553 count x.mie | true` exited 101 with a Rust panic.
+  A closed pipe is now a clean exit 0, as it already was for `decode` and
+  `dump`; any other write failure is a runtime error, exit 1.
+- **`dump` panicked on a file that shrank while it read** (`L2-CLI-013`).
+  A record whose declared extent ran past the file's new end sliced out of
+  range; the dump now notes the bytes needed and available, as it does at the
+  end of a file.
+- **The public `read_u16` / `read_u16_array` panicked on an offset near
+  `usize::MAX`** (`L1-ROB-001`), through an overflowing addition. They now
+  return `None`, as they do for any read past the end.
+- **A read error at start-up was reported as an empty recording**
+  (`L2-RDR-005`, `L1-EXIT-010`). When the input failed to read during header
+  detection, the reader yielded the I/O error and then also declared the
+  recording empty. It now reports the error alone.
+- **`--glob 'C:\*.mie'` on Windows read the current directory of drive C**
+  (`L2-MRG-001`). Splitting the pattern dropped the root separator, leaving
+  `C:`, which Windows resolves to the drive's current directory. The root is
+  now kept.
+- **A strict record failure could pass a merge as a `.partial`**
+  (`L2-MRG-004`). Under `--strict --allow-partial`, a merge input whose first
+  record strict mode rejects was left out and the run exited 0; the same
+  record anywhere else failed the run with exit 1. It now fails the run
+  wherever it sits. `--allow-partial` still leaves out an input that cannot
+  be read, is not a recording, or loses sync.
+- **Python `to_dict()` raised `OverflowError` at the ends of the calendar**
+  (`L3-PY-020`). A record on 1 January of year 1 at a positive UTC offset, or
+  on 31 December 9999 at a negative one, has a UTC instant outside Python's
+  `datetime` range. The value is now built in local time and given its zone.
+
 ## [5.13.0] — 2026-12-20
 
 What `TIME_STAMP` means, made explicit. A Parquet file's `TIME_STAMP` is now a number -- a real

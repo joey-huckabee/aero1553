@@ -130,31 +130,6 @@ fn directory_has_wildcard(directory: &str) -> bool {
     directory.contains(['*', '?'])
 }
 
-/// Expand a single-directory glob `DIR/PATTERN` (or `PATTERN` for the current
-/// directory). PATTERN wildcards (`*`, `?`) apply to the **filename only** —
-/// no recursive `**`, no brace expansion. Returns matching regular files
-/// sorted lexicographically by path (deterministic across implementations,
-/// L2-MRG-001).
-///
-/// "Regular file" is decided **after following symlinks** (`Path::is_file`, not
-/// `DirEntry::file_type`). The two disagree on exactly one entry — a symlink
-/// pointing at a recording — and `DirEntry::file_type` does not follow it, so
-/// this used to drop the symlink that Python's `entry.is_file()` kept. A
-/// recording reached through a symlink is a recording; the same `--glob` has to
-/// resolve to the same set in every implementation (L2-MRG-001), and this is the
-/// reading that agrees with the shell.
-///
-/// A dangling symlink answers `false` and is skipped, which is also what a
-/// broken link deserves: the merge would only fail to open it a moment later.
-///
-/// # Errors
-///
-/// Returns an [`io::ErrorKind::InvalidInput`] error, without touching the
-/// filesystem, when the directory part holds a wildcard (`captures/**/*.mie`,
-/// `capt*/a.mie`): the CLI reports that as a usage error. Otherwise returns the
-/// [`io::Error`] from enumerating the directory. A pattern matching nothing is
-/// **not** an error — it yields an empty list, which is what lets the CLI report
-/// "matched no files" distinctly from "could not read the directory".
 /// Split a `--glob` pattern at its last separator into the directory to read
 /// and the filename pattern (L2-MRG-001 clause 1).
 ///
@@ -183,6 +158,31 @@ fn split_glob(pattern: &str) -> (PathBuf, &str) {
     (PathBuf::from(dir), &pattern[i + 1..])
 }
 
+/// Expand a single-directory glob `DIR/PATTERN` (or `PATTERN` for the current
+/// directory). PATTERN wildcards (`*`, `?`) apply to the **filename only** —
+/// no recursive `**`, no brace expansion. Returns matching regular files
+/// sorted lexicographically by path (deterministic across implementations,
+/// L2-MRG-001).
+///
+/// "Regular file" is decided **after following symlinks** (`Path::is_file`, not
+/// `DirEntry::file_type`). The two disagree on exactly one entry — a symlink
+/// pointing at a recording — and `DirEntry::file_type` does not follow it, so
+/// this used to drop the symlink that Python's `entry.is_file()` kept. A
+/// recording reached through a symlink is a recording; the same `--glob` has to
+/// resolve to the same set in every implementation (L2-MRG-001), and this is the
+/// reading that agrees with the shell.
+///
+/// A dangling symlink answers `false` and is skipped, which is also what a
+/// broken link deserves: the merge would only fail to open it a moment later.
+///
+/// # Errors
+///
+/// Returns an [`io::ErrorKind::InvalidInput`] error, without touching the
+/// filesystem, when the directory part holds a wildcard (`captures/**/*.mie`,
+/// `capt*/a.mie`): the CLI reports that as a usage error. Otherwise returns the
+/// [`io::Error`] from enumerating the directory. A pattern matching nothing is
+/// **not** an error — it yields an empty list, which is what lets the CLI report
+/// "matched no files" distinctly from "could not read the directory".
 pub fn expand_glob(pattern: &str) -> io::Result<Vec<PathBuf>> {
     // A textual split at the LAST separator, with the platform deciding what a
     // separator is (L2-MRG-001 clause 1). This used `Path::file_name` and
