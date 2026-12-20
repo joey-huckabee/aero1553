@@ -19,6 +19,11 @@ shared behavior) holds at any compatible version pair. See
 
 ## [Unreleased]
 
+### Documentation
+
+- **`docs/ROADMAP.md`'s tablekit follow-ups** name the vendored tablekit (0.9.0 since
+  5.13.0, not 0.8.1) and the tablekit release each item is targeted for.
+
 ### Fixed
 
 Seven defects found by a source review of 5.13.0, each reproduced by a test
