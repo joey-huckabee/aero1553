@@ -39,6 +39,7 @@ utc_offset         = "+00:00"    # Z | +HH:MM | -HH:MM (iso zone; Parquet clock 
 # threads          = 2           # 0..=16 row-rendering threads (unset = min(cores-1, 2))
 parquet_compression    = "zstd"   # zstd | snappy | gzip | none (Parquet only)
 parquet_row_group_rows = 65536    # records per Parquet row group, >= 1, no upper limit
+parquet_profile        = "impala" # impala | iceberg: the table the file is typed for
 
 [mux]
 enabled   = true                 # populate MUX from the file name (--no-mux disables)
@@ -80,6 +81,7 @@ exclude_subaddresses = []        # array of integers in [0, 31]
 | `output.threads` | int | unset (`min(cores - 1, 2)`) | `--threads` | L2-WRT-027 |
 | `output.parquet_compression` | string | `"zstd"` | `--parquet-compression` | L2-WRT-029 |
 | `output.parquet_row_group_rows` | int | `65536` | `--parquet-row-group-rows` | L2-WRT-029 |
+| `output.parquet_profile` | string | `"impala"` | `--parquet-profile` (and `sql --profile`) | L2-WRT-031 |
 | `mux.enabled` | bool | `true` | `--no-mux` (sets `false`) | L2-WRT-020 |
 | `mux.delimiter` | string | `"."` | `--mux-delimiter` | L2-WRT-020 |
 | `mux.field` | int | `4` | `--mux-field` | L2-WRT-020 |
@@ -449,6 +451,14 @@ Records per Parquet row group (`L2-WRT-029`). A row group is the most a Parquet 
 There is deliberately no upper limit. A value too large for the machine's memory fails the way any out-of-memory process does, part-way through the decode, and -- the output being committed only on success -- leaves no file behind.
 
 **Validation:** TOML integer only; `0`, a negative number or a non-integer is rejected at load time (exit `5`), and on the CLI is a usage error (exit `4`).
+
+### `parquet_profile`
+
+**Type:** string · **Default:** `"impala"` · **Values:** `impala`, `iceberg` · **CLI:** `--parquet-profile`
+
+The table a Parquet output is typed for (`L2-WRT-031`), one of tablekit's built-in profiles. `impala` (`cloudera-impala-hive-v1`) writes Impala and Hive types, `RT` an `INT32` annotated as a 16-bit integer, and no field IDs -- 5.13.0's only output. `iceberg` (`iceberg-lakehouse-v1`) writes every integer as a plain `INT32` or `INT64` and gives each column the Parquet field ID of its position, 1 to 46, which is how Iceberg matches a file's columns to a table's. The rows and values are the same under either; the file's footer key `aero1553.parquet_profile` names the profile. It is also the profile `aero1553 sql` describes when `--profile` is not given. No effect on CSV output.
+
+**Validation:** exact spelling, lower case; anything else is rejected at load time (exit `5`), and on the CLI is a usage error (exit `4`). Accepted, and inert, in a build without Parquet support.
 
 ---
 

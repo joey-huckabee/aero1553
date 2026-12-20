@@ -247,6 +247,11 @@ The Rust Parquet output SHALL be written by `tablekit-parquet` (L3-RS-002) from 
 
 Behind a feature because Parquet is the one output that needs the `parquet` crate and C code (`zstd-sys`): a build that wants only the vendor CSV keeps the dependency set it had. The encoder thread is a pipeline, not a pool: tablekit encodes a row group's columns in turn, so one thread per file is all the overlap there is without changes to tablekit. It made the golden `a-large` decode about 20% faster on a 4-CPU x86 machine, byte for byte the same file.
 
+**L3-RS-023** · Parent: L2-CLI-026 · Verification: T, I
+The Rust `sql` subcommand SHALL be built in a private module `rust/src/sql.rs` behind the `parquet` feature, and SHALL take every column type from the tablekit profile's mapping of the type the Parquet writer gives that column (`writer::parquet_fields`, the writer's own list), looked up through the same function the writer uses to select the profile. aero1553 SHALL keep no table of SQL type names of its own.
+
+A type table of our own would be a second source of truth for what the writer already decided, and the two would drift the first time a profile changed a mapping. Sharing the field list and the profile lookup makes a drift impossible to write; the tests then check the result against the files PyArrow reads, which is a referee the code does not share.
+
 ---
 
 ## L3-CPP: C++ implementation technology (withdrawn)

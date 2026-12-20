@@ -294,6 +294,7 @@ pipe a recording through it; redirect with `cmd` instead.
 | `--format FORMAT` | `csv` \| `parquet` | `csv` | Output format. `parquet` writes the same rows and columns as the CSV, typed, to an Apache Parquet file (`L2-WRT-029`); it needs `-o` and is never written to standard output ([why](USER-GUIDE.md#why-parquet-needs--o)). Exact spelling, lower case. Overrides `[output] format`. See [`USER-GUIDE.md`](USER-GUIDE.md#parquet-output). |
 | `--parquet-compression NAME` | `zstd` \| `snappy` \| `gzip` \| `none` | `zstd` | How a Parquet output's pages are compressed (`L2-WRT-029`). Same rows whichever is chosen; `zstd` is about a sixth smaller than `snappy` at the same speed, `gzip` slightly smaller again at twice the time. Choose `snappy` for a reader that refuses zstd (old Impala). No effect on CSV. Overrides `[output] parquet_compression`. |
 | `--parquet-row-group-rows N` | integer, `1` and up, no upper limit | `65536` | Records per Parquet row group (`L2-WRT-029`): the most a Parquet decode holds in memory at once, about 280 bytes a record (twice that with the encoding thread). No upper limit -- size it to the machine. No effect on CSV. Overrides `[output] parquet_row_group_rows`. |
+| `--parquet-profile NAME` | `impala` \| `iceberg` | `impala` | The table the Parquet file is typed for (`L2-WRT-031`). `impala` writes Impala/Hive types (`RT` a 16-bit integer) with no field IDs -- 5.13.0's only output. `iceberg` writes Iceberg types (every integer a plain 32- or 64-bit one) and numbers the columns with Parquet field IDs 1 to 46. Same rows and values either way; the file's footer names the profile (`aero1553.parquet_profile`). [`sql`](#sql) prints the matching `CREATE TABLE`. No effect on CSV. Overrides `[output] parquet_profile`. |
 | `--no-clobber` | flag | off | Refuse to overwrite an existing output file (`L2-WRT-017`). Before decoding, the run is refused if any file the options could write already exists: the `-o` file; its `_errors` file with `--separate-errors`; and the `.partial` of each with `--allow-partial` — whether or not this run would have written it. The refusal is also enforced **at the commit** and is atomic (`L2-WRT-023`), so a file created while the decode is running is refused rather than overwritten. Mirrors `[output] no_clobber`. |
 | `--separate-errors` | flag | off | Route errored/spurious messages to a separate `<output>_errors.csv`, leaving only clean records in the main CSV. Default (omitted): every record goes to one CSV with the `ERROR`/`ERROR_CODE` columns populated. Stdout is always inline, so the flag is ignored there with a WARN. Mirrors `[decode] error_mode`. |
 | `--max-sort-group N` | int `1..=1048576` | `65536` | Maximum consecutive same-`TIME_STAMP` records buffered while ordering rows by `RT` then `MSG` (`L1-OUT-003`, `L2-WRT-022`). **`1` disables reordering** and emits raw DDC capture order — use it with `--no-mux` for a byte-for-byte vendor-CSV diff. On overflow the run is written in arrival order with one WARN; no row is dropped. Mirrors `[output] max_sort_group`. |
@@ -453,6 +454,34 @@ aero1553 dump <INPUT> [options]
 
 `dump` consumes only the `[logging]` level from `--config`; the decode-time keys
 (`input_time_format`, filters, `strict`, …) do not apply to a hex dump.
+
+---
+
+## sql
+
+Print the `CREATE TABLE` statement for the Parquet files `decode --format parquet` writes
+(`L1-OUT-006`, `L2-CLI-026`). It reads no recording.
+
+```
+aero1553 sql --time-stamp timestamp|count [options]
+```
+
+| Flag | Value | Default | Description |
+|------|-------|---------|-------------|
+| `--time-stamp KIND` | `timestamp` \| `count` | *(required)* | The `TIME_STAMP` the table holds. `timestamp` for files decoded with `--year` (a calendar-locked recording) or `--time-anchor`: their footer's `aero1553.time_stamp` is `timestamp-utc` or `timestamp-anchored`. `count` for the rest: `irig-us-of-year`, `freerun-us`, `standard-ticks`. One table cannot hold both. |
+| `--profile NAME` | `impala` \| `iceberg` | `[output] parquet_profile`, else `impala` | The table's dialect, matching `decode --parquet-profile`: `impala` prints an Impala `CREATE EXTERNAL TABLE ... STORED AS PARQUET`; `iceberg` a Trino `CREATE TABLE ... WITH (format = 'PARQUET')` for the Iceberg connector, followed by a commented `add_files` statement. |
+| `--table NAME` | identifier | `records` | Table name. |
+| `--schema NAME` | identifier | `mil1553` | Database (Impala) or schema (Trino). |
+| `--catalog NAME` | identifier | `iceberg` | Trino catalog; `iceberg` profile only (with `impala` it is a usage error). |
+| `--location URI` | printable ASCII, no `'` or `\` | *(the engine's)* | The table's storage location, written as given: `hdfs://...`, `s3://...`. |
+| `-o`, `--output FILE` | path | *(stdout)* | Write the statement to `FILE` instead, atomically, as `decode` writes its output. |
+| `--no-clobber` | flag | off | Refuse (exit `1`) to replace an existing `FILE`. |
+
+An identifier is letters, digits and `_`, starting with a letter (Impala also allows a
+leading `_`); the Iceberg statement writes it in lower case. Column types come from the
+same tablekit profile the Parquet writer uses, so the table matches the files. A build
+without Parquet support (`--no-default-features`) refuses `sql`, exit `4`. See
+[`USER-GUIDE.md`](USER-GUIDE.md#loading-parquet-into-a-table).
 
 ---
 

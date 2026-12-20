@@ -3389,7 +3389,7 @@ fn sql_writes_its_file_like_decode_does() {
         target.as_os_str(),
     ]);
     assert_eq!(exit_code(&wrote), 0);
-    assert!(wrote.stdout.is_empty());
+    assert_eq!(wrote.stdout, b"");
     assert_eq!(std::fs::read(&target).unwrap(), printed.stdout);
     let refused = run([
         std::ffi::OsStr::new("sql"),

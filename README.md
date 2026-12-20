@@ -58,8 +58,8 @@ aero1553 --config config/default.toml decode recording.mie -o decoded.csv
 
 ## CLI Reference
 
-`aero1553` has three subcommands — `decode` (binary → CSV), `count`, and
-`dump` — with an identical flag surface in the Rust and Python builds. The
+`aero1553` has four subcommands — `decode` (binary → CSV or Parquet), `count`,
+`dump`, and `sql` (the `CREATE TABLE` for its Parquet files) — with an identical flag surface in the Rust and Python builds. The
 **complete per-flag reference** (every option, with its default, value range, and
 config-key equivalent) lives in
 **[`docs/CLI-REFERENCE.md`](docs/CLI-REFERENCE.md)**. The Python package's

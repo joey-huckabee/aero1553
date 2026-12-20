@@ -16,7 +16,13 @@ BIN=$(realpath "${1:-$ROOT/rust/target/release/aero1553}")
 IMAGE=${TRINO_IMAGE:-trinodb/trino:476}
 WORK=$(mktemp -d)
 NAME=aero1553-trino-$$
-trap 'docker rm -f "$NAME" >/dev/null 2>&1 || true; rm -rf "$WORK"' EXIT
+cleanup() {
+    # Trino's files belong to the container's user: remove them from inside it.
+    docker exec "$NAME" rm -rf /lake/metastore /lake/warehouse >/dev/null 2>&1 || true
+    docker rm -f "$NAME" >/dev/null 2>&1 || true
+    rm -rf "$WORK" 2>/dev/null || true
+}
+trap cleanup EXIT
 
 mkdir -p "$WORK/catalog" "$WORK/lake/files/ts" "$WORK/lake/files/count" "$WORK/golden"
 python3 "$ROOT/tests/golden/golden.py" --out "$WORK/golden" a-small freerun-small >/dev/null
@@ -40,6 +46,7 @@ iceberg.catalog.type=TESTING_FILE_METASTORE
 hive.metastore.catalog.dir=local:///lake/metastore
 fs.native-local.enabled=true
 local.location=/
+iceberg.add-files-procedure.enabled=true
 EOF
 # The container's user is not the runner's.
 chmod -R a+rwX "$WORK/lake" "$WORK/catalog"

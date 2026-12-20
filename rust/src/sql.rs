@@ -245,7 +245,8 @@ mod tests {
     #[test]
     fn every_profile_is_built_in() {
         for p in ParquetProfile::ALL {
-            let found = tablekit_parquet::Profile::lookup(p.id()).map(|t| t.id());
+            let found =
+                tablekit_parquet::Profile::lookup(p.id()).map(tablekit_parquet::Profile::id);
             assert_eq!(found, Some(p.id()));
             assert_eq!(table_profile(p).id(), p.id());
         }
@@ -300,7 +301,9 @@ mod tests {
             };
             assert!(create_table(&req).is_err(), "{table} {schema} {catalog}");
         }
-        for location in ["s3://a/it's", "C:\\data", "s3://a/\u{e9}", "s3://a\n"] {
+        // An accented letter, built here: a shipped literal stays ASCII (L2-CLI-014).
+        let accented = format!("s3://a/{}", char::from(0xE9_u8));
+        for location in ["s3://a/it's", "C:\\data", &accented, "s3://a\n"] {
             let req = SqlRequest {
                 location: Some(location.into()),
                 ..base.clone()
