@@ -206,8 +206,8 @@ disk to CSV:
    strings, booleans, single-line arrays, and numbers in TOML 1.0's grammar (separators and
    `0x` / `0o` / `0b` since 5.9.0, L2-CFG-014). Produces `DecoderConfig`. Precedence: **CLI
    overrides > config file > defaults**, applied via `DecoderConfig::with_overrides(ConfigOverrides)`.
-10. **`cli.rs` -- `run(argv)`**: hand-rolled argument parsing with three subcommands (`decode`,
-    `count`, `dump`). `count` is its own subcommand since v2 (it was a `--count` flag in v1).
+10. **`cli.rs` -- `run(argv)`**: hand-rolled argument parsing with four subcommands (`decode`,
+    `count`, `dump`, `sql`). `count` is its own subcommand since v2 (it was a `--count` flag in v1).
     The default error mode is `inline` (every record in one CSV with `ERROR` / `ERROR_CODE`
     populated); `--separate-errors` toggles the split-file mode. The former `--inline-errors`
     flag was removed when the polarity was reversed, so passing it is a usage error.
@@ -247,6 +247,9 @@ disk to CSV:
     already reported at file granularity (merge, L2-MRG-006).
 14. **`text.rs`**: the one rule for printing text the program did not write (L2-CLI-025); see
     Conventions. **`dump.rs`** is the `dump` subcommand, reading through the same `Window`.
+    **`sql.rs`** is the `sql` subcommand (L2-CLI-026, behind `parquet`): the `CREATE TABLE`
+    for the Parquet files, each column typed by the tablekit profile the writer uses
+    (`--parquet-profile`, L2-WRT-031) -- never by a type table of its own (L3-RS-023).
     **`error.rs`** is `MieError` (below).
 
 ### Error handling model (important and non-obvious)
@@ -444,7 +447,7 @@ SHA-256.
 ## Reference docs
 
 - `docs/USER-GUIDE.md` -- end-to-end walkthrough for analysts and operators: install, first
-  decode, the three subcommands, common workflows, reading the CSV, diagnosing failures. The
+  decode, the subcommands, common workflows, reading the CSV, diagnosing failures. The
   front door for non-maintainer readers.
 - `docs/EXAMPLES.md` -- runnable cookbook of operator tasks, from a first decode to a full
   vendor-CSV diff workflow and CI batch scripts with proper exit-code handling.

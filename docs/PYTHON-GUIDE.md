@@ -1269,6 +1269,10 @@ exit 0 True
 goes to the process's real standard output and error, so capture it at that
 level (a subprocess, or pytest's `capfd`) rather than by swapping `sys.stdout`.
 
+Every subcommand is there, `sql` included: `main(["sql", "--time-stamp",
+"timestamp", "-o", "records.sql"])` writes the `CREATE TABLE` for the Parquet
+files a decode writes (see [USER-GUIDE.md](USER-GUIDE.md#loading-parquet-into-a-table)).
+
 ---
 
 ## 18. Performance

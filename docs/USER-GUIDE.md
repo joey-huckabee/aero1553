@@ -4,7 +4,7 @@ End-to-end walkthrough for analysts and operators who need to turn a DDC MIE bin
 
 - Picking an implementation and installing it.
 - Decoding your first file.
-- The three CLI subcommands and when to use each.
+- The CLI subcommands and when to use each.
 - The common workflows: stdout piping, error separation, partial decoding, filtering, site-wide config.
 - Reading the CSV output.
 - Diagnosing failures.
@@ -109,7 +109,7 @@ The `decode exit class:` line is always emitted at INFO; it names one of `comple
 
 ---
 
-## 5. The three subcommands
+## 5. The subcommands
 
 ### `decode` — primary
 
@@ -152,6 +152,18 @@ aero1553 dump suspect.mie --raw --offset 0 --length 256
 ```
 
 Record-aware mode is the default and what you want most of the time — it annotates each record with its Type Word, timestamp, Command Word, RT/SA/direction, and word count (an errored record also gets its Error Word; a `SPURIOUS_DATA` record, which has no Command Word, gets a count of its leftover words instead), then dumps the record's bytes. Raw mode is for the cases where validation rejects everything and you want to look at the literal bytes.
+
+### `sql` — the table for Parquet files
+
+Prints the `CREATE TABLE` statement for the Parquet files `decode --format parquet` writes,
+for Impala/Hive or for Trino over Iceberg. It reads no recording.
+
+```bash
+aero1553 sql --time-stamp timestamp                     # Impala, files decoded with --year
+aero1553 sql --profile iceberg --time-stamp count -o records.sql
+```
+
+See [Loading Parquet into a table](#loading-parquet-into-a-table).
 
 ---
 
@@ -816,9 +828,10 @@ aero1553.year: 2024
 aero1553.utc_offset: Z
 aero1553.time_anchor:
 aero1553.standard_tick_rate_hz:
+aero1553.parquet_profile: cloudera-impala-hive-v1
 ```
 
-`created_by` names the version of tablekit's Parquet writer, not Aero1553's; the
+`created_by` names the revision of tablekit's Parquet file layout, not Aero1553's version; the
 `aero1553.*` keys below it are the footer's key-value metadata, which say what `TIME_STAMP`
 holds and the settings behind it (`pq.ParquetFile("rec.parquet").metadata.metadata`). A recording
 longer than a row group (65,536 records by default) has one row group per 65,536 records.
@@ -970,6 +983,7 @@ Every key is in every file; a setting you did not give is the empty string:
 | `aero1553.utc_offset` | `--utc-offset`, `Z` or `+HH:MM` / `-HH:MM`; `Z` when not given, since that is the offset applied |
 | `aero1553.time_anchor` | `--time-anchor`, as you wrote it |
 | `aero1553.standard_tick_rate_hz` | `--standard-tick-rate-hz` |
+| `aero1553.parquet_profile` | the table the file is typed for: `cloudera-impala-hive-v1` or `iceberg-lakehouse-v1` (`--parquet-profile`) |
 
 ```python
 import pyarrow.parquet as pq
@@ -1021,6 +1035,66 @@ df["TIME"] = pd.Timestamp("2024-01-01", tz="UTC") + pd.to_timedelta(df.TIME_STAM
   differently from the vendor's CSV (see [VENDOR-CSV-DIFFS.md](VENDOR-CSV-DIFFS.md)
   section 5). The decoder WARNs whenever it resolves a day into a date, as it does for
   `--year`.
+
+#### Loading Parquet into a table
+
+A query engine reads Parquet files through a table, and the table's column types have to
+be the files'. `aero1553 sql` prints that table, so you never write the 46 column types by
+hand. Two kinds of table are supported, and a decode writes its file for one of them with
+`--parquet-profile` (`[output] parquet_profile`):
+
+| `--parquet-profile` | Engine | How the engine finds a file's columns | `RT` | Field IDs |
+|---|---|---|---|---|
+| `impala` (default) | Impala, Hive | by position | `SMALLINT` | none |
+| `iceberg` | Trino (Iceberg connector), and other Iceberg engines | by Parquet field ID | `INTEGER` | 1 to 46 |
+
+The rows and values are the same either way; only the column types and field IDs differ.
+
+**One table per kind of `TIME_STAMP`.** A table holds files decoded with a year or an anchor
+(`--time-stamp timestamp`) or files without (`--time-stamp count`), never both -- see
+[Loading many files into one table](#loading-many-files-into-one-table). `sql` requires you
+to say which.
+
+**Impala or Hive:**
+
+```bash
+aero1553 decode rec.mie --format parquet --year 2024 -o rec.parquet
+aero1553 sql --time-stamp timestamp --location hdfs:///data/mil1553/records -o records.sql
+hdfs dfs -put rec.parquet /data/mil1553/records/
+impala-shell -f records.sql
+```
+
+The statement is a `CREATE EXTERNAL TABLE IF NOT EXISTS` over the directory: every Parquet
+file put there is part of the table (run `REFRESH mil1553.records` in Impala after adding
+files).
+
+**Iceberg, through Trino:**
+
+```bash
+aero1553 decode rec.mie --format parquet --parquet-profile iceberg --year 2024 -o rec.parquet
+aero1553 sql --profile iceberg --time-stamp timestamp --location s3://lake/mil1553/records -o records.sql
+trino -f records.sql
+```
+
+An Iceberg table reads only the files registered with it, so copying a file into the
+table's directory is not enough. Put the files in a directory of their own and register it,
+as the statement's last (commented) line shows:
+
+```sql
+ALTER TABLE "iceberg"."mil1553"."records" EXECUTE add_files(location => 's3://lake/incoming/rec', format => 'PARQUET');
+```
+
+Trino ships `add_files` switched off; the catalog's administrator enables it with
+`iceberg.add-files-procedure.enabled=true` in the catalog's properties file. `add_files`
+matches the files' columns to the table's by field ID, which `--parquet-profile
+iceberg` writes. A file decoded with the default profile has none, and is the wrong file for
+an Iceberg table.
+
+`--table`, `--schema` (default `mil1553`) and, for Trino, `--catalog` (default `iceberg`)
+name the table; [`CLI-REFERENCE.md`](CLI-REFERENCE.md#sql) lists every option. The table is
+not partitioned: the decoder writes no partitioned layout. An Iceberg table can be given a
+partition spec later (`ALTER TABLE ... SET PROPERTIES partitioning = ...`) without rewriting
+its files.
 
 #### Why Parquet needs `-o`
 

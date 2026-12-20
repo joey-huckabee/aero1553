@@ -157,6 +157,14 @@ Out-of-scope items are listed separately under **Non-Requirements**.
 
 **Verification Method**: Test (T)
 
+### L1-OUT-006
+
+**Statement**: The decoder SHALL provide, for each kind of table its Parquet output can be loaded into, the table definition that matches the files it writes: column names, order and types, so that a table created from the definition reads every file written for it without a type the operator wrote by hand.
+
+**Rationale**: A Parquet file is loaded into an engine through a table, and the table's column types have to be the file's. Written by hand, they drift: `RT` is a 16-bit integer to Impala and a plain one to Iceberg, and `TIME_STAMP` is a timestamp in one file and a count in another, so a hand-written definition that suits one decode refuses the next. The decoder already knows each file's types -- it chose them -- so it is the one place a definition can come from without a second source of truth.
+
+**Verification Method**: Test (T)
+
 ---
 
 ## L1-DLT: DELTA inter-arrival tracking

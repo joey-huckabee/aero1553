@@ -19,10 +19,34 @@ shared behavior) holds at any compatible version pair. See
 
 ## [Unreleased]
 
+### Added
+
+- **`aero1553 sql`: the table for the Parquet files** (`L1-OUT-006`, `L2-CLI-026`,
+  `L3-RS-023`). Prints the `CREATE TABLE` statement for the files `decode --format
+  parquet` writes -- an Impala `CREATE EXTERNAL TABLE ... STORED AS PARQUET`, or a Trino
+  `CREATE TABLE` for the Iceberg connector with a commented `add_files` step -- so the 46
+  column types are never written by hand. `--time-stamp timestamp|count` is required (one
+  table cannot hold both kinds of `TIME_STAMP`); `--table`, `--schema`, `--catalog`,
+  `--location`, `-o` and `--no-clobber` as in `docs/CLI-REFERENCE.md`. The types come from
+  the same tablekit profile the Parquet writer uses. Checked three ways: byte-exact
+  conformance oracles, a pytest referee that maps the types PyArrow reads from the decoded
+  files to SQL by its own table, and a new CI workflow (`trino.yml`,
+  `scripts/trino-check.sh`) in which Trino creates the Iceberg table, registers decoded
+  files with `add_files`, and reads back the CSV's row count and column sums.
+- **`decode --parquet-profile impala|iceberg`** (`[output] parquet_profile`,
+  `L2-WRT-031`). `impala`, the default, is 5.13.0's output. `iceberg` writes the
+  `iceberg-lakehouse-v1` profile: every integer a plain `INT32` / `INT64` and each column
+  numbered with Parquet field ID 1 to 46, which is how Iceberg matches a file to a table.
+  The rows and values are the same under both, checked cell by cell against the CSV over
+  every conformance decode and the golden recordings.
+- **Every Parquet file's footer names its profile**, in a new key
+  `aero1553.parquet_profile` (`L2-WRT-030` clause 2). This is the one byte change to a
+  default Parquet file.
+
 ### Changed
 
-- **tablekit 0.12.0** (`L3-RS-002`, `L3-RS-022`), vendored in place of 0.9.0. Parquet
-  output is byte for byte what 5.13.0 wrote: 144 cases (nine decodes -- single file,
+- **tablekit 0.12.0** (`L3-RS-002`, `L3-RS-022`), vendored in place of 0.9.0. On its own
+  it changed no byte of Parquet output against 5.13.0: 144 cases (nine decodes -- single file,
   merge, `--separate-errors` with a filter, each `TIME_STAMP` kind -- under every codec,
   `--threads` 0 and 2, and two row-group sizes) compared equal, exit codes included.
   tablekit's built-in profile is now Rust code, so `serde`, `serde_derive`, `toml`,

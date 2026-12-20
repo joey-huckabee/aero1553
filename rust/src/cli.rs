@@ -50,6 +50,7 @@ COMMANDS:
   decode <INPUT>... Decode MIE file(s) to CSV (2+ inputs -> time-sorted merge)
   count  <INPUT>    Print message count (no CSV)
   dump   <INPUT>    Hex dump (raw or record-aware)
+  sql               Print the CREATE TABLE for decode's Parquet files
 
   An INPUT of - reads the recording from standard input (decode and count;
   the only input). After --, - is a file named -.
@@ -135,6 +136,9 @@ DECODE OPTIONS:
   --parquet-row-group-rows N            Records per Parquet row group (default
                                         65536, at least 1, no upper limit).
                                         Memory grows with N. L2-WRT-029.
+  --parquet-profile impala|iceberg      The table the Parquet file is typed
+                                        for (default impala); see the sql
+                                        subcommand. L2-WRT-031.
   --no-mux                              Leave the MUX column empty
                                         (vendor-exact). Default: MUX is
                                         derived from the file name (L2-WRT-020)
@@ -191,6 +195,24 @@ DUMP OPTIONS:
   --length N                            Bytes to dump, raw mode (decimal or 0xHEX)
   --records N                           Max records, record mode (decimal or 0xHEX)
 
+SQL OPTIONS:
+  --time-stamp timestamp|count          Required: the TIME_STAMP the table
+                                        holds -- timestamp for files decoded
+                                        with --year or --time-anchor, count
+                                        for the others. L2-CLI-026.
+  --profile impala|iceberg              The table's dialect: Impala/Hive, or
+                                        Trino over Iceberg (default:
+                                        output.parquet_profile, else impala)
+  --table NAME                          Table name (default records)
+  --schema NAME                         Database / schema (default mil1553)
+  --catalog NAME                        Trino catalog, iceberg only (default
+                                        iceberg)
+  --location URI                        Where the table's files are; default:
+                                        the engine's own
+  -o, --output FILE                     Write to FILE (atomically) instead of
+                                        standard output
+  --no-clobber                          Refuse to replace an existing FILE
+
 EXAMPLES:
   aero1553 decode rec.mie -o out.csv
   aero1553 decode rec.mie --separate-errors --include-rts 15
@@ -198,6 +220,7 @@ EXAMPLES:
   aero1553 decode --glob 'recordings/*.mie' -o merged.csv
   aero1553 count rec.mie
   aero1553 dump rec.mie --records 10
+  aero1553 sql --profile iceberg --time-stamp timestamp
 ";
 
 #[derive(Debug)]
@@ -208,6 +231,7 @@ enum Command {
     Decode(Box<DecodeArgs>),
     Count(InputArg),
     Dump(Box<DumpArgs>),
+    Sql(Box<SqlArgs>),
 }
 
 /// A subcommand's input: a path, or standard input, spelled as a lone `-`
@@ -253,6 +277,8 @@ struct DecodeArgs {
     parquet_compression: Option<crate::writer::ParquetCompression>,
     /// `--parquet-row-group-rows <N>` (L2-WRT-029): at least 1, no upper limit.
     parquet_row_group_rows: Option<usize>,
+    /// `--parquet-profile <NAME>` (L2-WRT-031).
+    parquet_profile: Option<crate::writer::ParquetProfile>,
     /// `--no-mux`: disable MUX-from-filename population (vendor-exact output).
     no_mux: bool,
     /// `--mux-delimiter <D>`: field separator for MUX extraction.
@@ -294,6 +320,19 @@ struct DumpArgs {
     offset: usize,
     length: Option<usize>,
     records: Option<u64>,
+}
+
+/// `sql`'s arguments (L2-CLI-026).
+#[derive(Debug, Default)]
+struct SqlArgs {
+    profile: Option<crate::writer::ParquetProfile>,
+    time_stamp: Option<String>,
+    table: Option<String>,
+    schema: Option<String>,
+    catalog: Option<String>,
+    location: Option<String>,
+    output: Option<PathBuf>,
+    no_clobber: bool,
 }
 
 #[derive(Debug, Default)]
@@ -563,6 +602,7 @@ fn run_command(argv: Vec<String>) -> u8 {
         Command::Decode(args) => run_decode(globals, *args),
         Command::Count(input) => run_count(globals, input).map(|()| exit_code::SUCCESS),
         Command::Dump(args) => run_dump(globals, *args).map(|()| exit_code::SUCCESS),
+        Command::Sql(args) => run_sql(globals, *args).map(|()| exit_code::SUCCESS),
     };
 
     match result {
@@ -609,7 +649,7 @@ fn unknown_option(command: &str, token: &str) -> String {
 }
 
 /// What a command line that names no command is told, once it has arguments.
-const NO_COMMAND: &str = "no command given; expected decode, count or dump";
+const NO_COMMAND: &str = "no command given; expected decode, count, dump or sql";
 
 /// True for any accepted spelling of the version flag: the short `-V` / `-v`,
 /// or a `--version` long flag in any letter case (`--version`, `--VERSION`,
@@ -764,6 +804,10 @@ fn parse_subcommand(cmd_token: &str, iter: &mut ArgIter<'_>) -> Result<Command, 
             parse_dump(iter),
             iter,
         )?))),
+        "sql" => Ok(Command::Sql(Box::new(parse_or_help(
+            parse_sql(iter),
+            iter,
+        )?))),
         // No `-h`/`--help` arm: `parse_global_flags` intercepts both before a
         // subcommand token is ever produced, so one here was unreachable — until
         // `--` made it reachable, and then wrong. After the end-of-options
@@ -778,7 +822,7 @@ fn parse_subcommand(cmd_token: &str, iter: &mut ArgIter<'_>) -> Result<Command, 
                 return Err(print_info(HELP));
             }
             Err(die(&format!(
-                "unknown command {}; expected decode, count or dump",
+                "unknown command {}; expected decode, count, dump or sql",
                 crate::text::quote(other)
             )))
         }
@@ -1188,6 +1232,12 @@ fn parse_decode(iter: &mut ArgIter<'_>) -> Result<DecodeArgs, ParseError> {
                     &a.value("--parquet-row-group-rows", iter)?,
                 )?);
             }
+            "--parquet-profile" => {
+                args.parquet_profile = Some(parse_parquet_profile(
+                    "--parquet-profile",
+                    &a.value("--parquet-profile", iter)?,
+                )?);
+            }
             "--mux-delimiter" => {
                 args.mux_delimiter = Some(parse_mux_delimiter(&a.value("--mux-delimiter", iter)?)?);
             }
@@ -1408,6 +1458,40 @@ fn parse_dump(iter: &mut ArgIter<'_>) -> Result<DumpArgs, ParseError> {
     Ok(args)
 }
 
+/// `sql`'s arguments (L2-CLI-026). It takes no input; every value is checked when the
+/// statement is built, where the profile's identifier rules are known.
+fn parse_sql(iter: &mut ArgIter<'_>) -> Result<SqlArgs, ParseError> {
+    let mut args = SqlArgs::default();
+    while let Some(token) = iter.next() {
+        let a = Arg::split(token);
+        match a.name.as_str() {
+            "--profile" => {
+                args.profile = Some(parse_parquet_profile(
+                    "--profile",
+                    &a.value("--profile", iter)?,
+                )?);
+            }
+            "--time-stamp" => args.time_stamp = Some(a.value("--time-stamp", iter)?),
+            "--table" => args.table = Some(a.value("--table", iter)?),
+            "--schema" => args.schema = Some(a.value("--schema", iter)?),
+            "--catalog" => args.catalog = Some(a.value("--catalog", iter)?),
+            "--location" => args.location = Some(a.value("--location", iter)?),
+            "-o" | "--output" => args.output = Some(path_arg(a.value("--output", iter)?)),
+            "--no-clobber" if a.bare() => args.no_clobber = true,
+            "-h" | "--help" if a.bare() => return Err(ParseError::HelpRequested),
+            _ if a.name.starts_with('-') => return Err(unknown_option("sql", &a.raw).into()),
+            _ => {
+                return Err(format!(
+                    "unexpected positional argument: {}; sql takes no input",
+                    crate::text::quote(&a.raw)
+                )
+                .into());
+            }
+        }
+    }
+    Ok(args)
+}
+
 fn parse_input_time_format_arg(s: &str) -> Result<TimestampFormat, String> {
     TimestampFormat::from_name_ci(s).ok_or_else(|| {
         format!(
@@ -1484,6 +1568,18 @@ fn parse_output_format_arg(s: &str) -> Result<String, String> {
         quote(s),
         crate::config::output_formats_valid()
     ))
+}
+
+/// `--parquet-profile` / `sql --profile` (L2-WRT-031, L2-CLI-026): one of the names
+/// `output.parquet_profile` takes. `flag` names the flag in the diagnostic.
+fn parse_parquet_profile(flag: &str, s: &str) -> Result<crate::writer::ParquetProfile, String> {
+    crate::writer::ParquetProfile::from_name(s).ok_or_else(|| {
+        format!(
+            "invalid {flag}: {}; valid: {}",
+            quote(s),
+            crate::writer::ParquetProfile::names()
+        )
+    })
 }
 
 /// `--parquet-compression` (L2-WRT-029): one of the names `output.parquet_compression` takes.
@@ -1819,6 +1915,7 @@ fn build_config_overrides(
         output_format: args.output_format.clone(),
         parquet_compression: args.parquet_compression,
         parquet_row_group_rows: args.parquet_row_group_rows,
+        parquet_profile: args.parquet_profile,
         output_time_format: args.output_time_format,
         year: args.year,
         utc_offset_minutes: args.utc_offset_minutes,
@@ -2294,6 +2391,7 @@ where
         let parquet = crate::writer::ParquetSettings {
             compression: cfg.parquet_compression,
             row_group_rows: cfg.parquet_row_group_rows,
+            profile: cfg.parquet_profile,
             time: crate::timebase::TimeSettings {
                 year: cfg.year,
                 utc_offset_minutes: cfg.utc_offset_minutes,
@@ -2524,6 +2622,85 @@ fn run_dump(globals: GlobalArgs, args: DumpArgs) -> Result<(), CliError> {
         hex_dump_records_to_stdout(&args.input, args.records, args.offset)
     };
     finish_dump(result)
+}
+
+/// `sql` (L2-CLI-026): the `CREATE TABLE` for the Parquet files `decode` writes, to standard
+/// output or atomically to `-o`. A build without Parquet support refuses it as a usage error.
+fn run_sql(globals: GlobalArgs, args: SqlArgs) -> Result<(), CliError> {
+    let cfg = resolve_config(&globals)?;
+    #[cfg(not(feature = "parquet"))]
+    {
+        let _ = (cfg, args);
+        Err(CliError::usage(
+            "sql describes Parquet files, and this build has no Parquet support",
+        ))
+    }
+    #[cfg(feature = "parquet")]
+    {
+        use crate::sql::{
+            DEFAULT_CATALOG, DEFAULT_SCHEMA, DEFAULT_TABLE, SqlRequest, TimeStampColumn,
+        };
+        let names = || TimeStampColumn::ALL.map(TimeStampColumn::as_str).join(", ");
+        let time_stamp = match args.time_stamp.as_deref() {
+            None => {
+                return Err(CliError::usage(format!(
+                    "sql requires --time-stamp: {}",
+                    names()
+                )));
+            }
+            Some(s) => TimeStampColumn::from_name(s).ok_or_else(|| {
+                CliError::usage(format!(
+                    "invalid --time-stamp: {}; valid: {}",
+                    quote(s),
+                    names()
+                ))
+            })?,
+        };
+        let profile = args.profile.unwrap_or(cfg.parquet_profile);
+        if args.catalog.is_some() && profile != crate::writer::ParquetProfile::Iceberg {
+            return Err(CliError::usage(
+                "--catalog names a Trino catalog, which only --profile iceberg has",
+            ));
+        }
+        let req = SqlRequest {
+            profile,
+            time_stamp,
+            table: args.table.unwrap_or_else(|| DEFAULT_TABLE.into()),
+            schema: args.schema.unwrap_or_else(|| DEFAULT_SCHEMA.into()),
+            catalog: args.catalog.unwrap_or_else(|| DEFAULT_CATALOG.into()),
+            location: args.location,
+        };
+        let text = crate::sql::create_table(&req).map_err(CliError::usage)?;
+        match args.output {
+            None => finish_stdout(write_stdout(&text), "sql"),
+            Some(path) => {
+                write_sql_file(&path, &text, args.no_clobber).map_err(CliError::from_decode_error)
+            }
+        }
+    }
+}
+
+/// Write `text` to `path` the way `decode` writes its output: a temp file beside it, renamed
+/// into place, never replacing an existing file under `no_clobber` (L2-WRT-017, L2-WRT-023).
+#[cfg(feature = "parquet")]
+fn write_sql_file(
+    path: &std::path::Path,
+    text: &str,
+    no_clobber: bool,
+) -> crate::error::MieResult<()> {
+    use std::io::Write as _;
+    if no_clobber && path.exists() {
+        return Err(MieError::ClobberRefused {
+            path: path.to_path_buf(),
+        });
+    }
+    let mut file = crate::writer::AtomicCsvFile::create(path.to_path_buf())?.no_clobber(no_clobber);
+    file.write_all(text.as_bytes())
+        .map_err(|source| MieError::WriterError {
+            destination: path.display().to_string(),
+            source,
+        })?;
+    file.commit()
 }
 
 /// Map a dump result to the CLI contract; see [`finish_stdout`].
@@ -3308,6 +3485,7 @@ mod tests {
             ("--format", "csv"),
             ("--parquet-compression", "zstd"),
             ("--parquet-row-group-rows", "1000"),
+            ("--parquet-profile", "iceberg"),
             ("--detect-records", "4"),
             ("--lookahead-records", "2"),
             ("--standard-tick-rate-hz", "1000000"),

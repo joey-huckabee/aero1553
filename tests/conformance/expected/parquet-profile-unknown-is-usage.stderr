@@ -1,0 +1,3 @@
+ERROR [aero1553::cli] invalid --parquet-profile: "delta"; valid: impala, iceberg
+Error: invalid --parquet-profile: "delta"; valid: impala, iceberg
+Run 'aero1553 --help' for usage.

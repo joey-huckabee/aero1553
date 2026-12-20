@@ -1,0 +1,3 @@
+ERROR [aero1553::cli] invalid --location: "s3://lake/it's"; it must be printable ASCII without ' or \
+Error: invalid --location: "s3://lake/it's"; it must be printable ASCII without ' or \
+Run 'aero1553 --help' for usage.

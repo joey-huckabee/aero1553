@@ -1,0 +1,54 @@
+name: Trino Iceberg
+
+# The real-engine check of `aero1553 sql --profile iceberg` (scripts/trino-check.sh):
+# Trino creates the generated table, registers decoded files with add_files and reads them
+# back. A container of about 1 GB, so it runs only when what it checks changes.
+on:
+  push:
+    branches: [main]
+    paths:
+      - rust/src/sql.rs
+      - rust/src/writer/**
+      - rust/src/writer.rs
+      - rust/src/cli.rs
+      - third_party/tablekit/**
+      - scripts/trino-check.sh
+      - .github/workflows/trino.yml
+  pull_request:
+    paths:
+      - rust/src/sql.rs
+      - rust/src/writer/**
+      - rust/src/writer.rs
+      - rust/src/cli.rs
+      - third_party/tablekit/**
+      - scripts/trino-check.sh
+      - .github/workflows/trino.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: trino-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  trino:
+    name: Trino reads the files the generated table describes
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+
+      - name: Build the release binary
+        working-directory: rust
+        run: cargo build --release
+
+      - name: Run the Trino check
+        run: bash scripts/trino-check.sh rust/target/release/aero1553

@@ -326,6 +326,22 @@ parquet_compression = "zstd"
 parquet_row_group_rows = 65536
 
 # ──────────────────────────────────────────────────────────────────────────
+# The table a Parquet output is typed for (L2-WRT-031). Parquet output only.
+#
+#   impala  -- Impala and Hive types (RT a 16-bit integer), no field IDs.
+#   iceberg -- Iceberg types (every integer a plain 32- or 64-bit one) and
+#              Parquet field IDs 1 to 46, one per column in order.
+#
+# The rows and values are the same either way. `aero1553 sql` prints the
+# matching CREATE TABLE, and uses this profile when --profile is not given.
+#
+# Overridden by --parquet-profile.
+#
+# Default: "impala"
+# ──────────────────────────────────────────────────────────────────────────
+parquet_profile = "impala"
+
+# ──────────────────────────────────────────────────────────────────────────
 # Overwrite protection.
 #
 #   false — Overwriting an existing output file succeeds (matches the usual

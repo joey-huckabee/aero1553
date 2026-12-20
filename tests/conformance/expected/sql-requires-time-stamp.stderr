@@ -1,0 +1,3 @@
+ERROR [aero1553::cli] sql requires --time-stamp: timestamp, count
+Error: sql requires --time-stamp: timestamp, count
+Run 'aero1553 --help' for usage.

@@ -286,7 +286,7 @@ class TestExitCodes:
         assert result.rc == EXIT_USAGE
         # The error and a pointer to --help, not the help itself (L2-CLI-022).
         assert result.err.splitlines()[-2:] == [
-            'Error: unknown command "no-such-command"; expected decode, count or dump',
+            'Error: unknown command "no-such-command"; expected decode, count, dump or sql',
             "Run 'aero1553 --help' for usage.",
         ]
 
