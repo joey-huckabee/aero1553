@@ -1,6 +1,6 @@
 """Vendor tablekit's CSV and Parquet writers into third_party/tablekit; check the copy.
 
-    python3 scripts/vendor-tablekit.py update CLONE TAG   # e.g. ../tablekit v0.12.0
+    python3 scripts/vendor-tablekit.py update CLONE TAG   # e.g. ../tablekit v0.12.1
     python3 scripts/vendor-tablekit.py check              # run by repo-hygiene and CI
 
 aero1553 writes its CSV with tablekit-csv and its Parquet with tablekit-parquet (L3-RS-002).

@@ -23,7 +23,7 @@ enum Width {
     Text,
 }
 
-/// Estimates uncompressed staging bytes so callers can cut a group before
+/// Estimates the nominal uncompressed size so callers can cut a group before
 /// appending another row to their own buffers. Passing a batch to the writer
 /// still writes one row group.
 ///

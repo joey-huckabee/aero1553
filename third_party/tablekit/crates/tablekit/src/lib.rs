@@ -80,9 +80,10 @@
 )]
 
 use std::fmt;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// What one column holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -673,7 +674,9 @@ impl From<io::Error> for TableError {
     }
 }
 
-/// The temporary file [`write_atomically`] writes before renaming: `NAME.tmp` beside `path`.
+/// Returns the legacy sibling name `NAME.tmp`.
+///
+/// [`write_atomically`] reserves a separate staging file for each write.
 #[must_use]
 pub fn temporary_path(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
@@ -681,34 +684,95 @@ pub fn temporary_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// Writes `path` whole or not at all: `write` fills a temporary file beside it
-/// ([`temporary_path`]), which replaces `path` only if `write` succeeds and the file is
-/// flushed. On failure the temporary file is removed and `path` is untouched.
+/// Writes through a uniquely reserved file beside `path` and replaces the target on success.
+///
+/// The file is flushed, synced and closed before replacement. Overlapping writers can each
+/// publish a complete file, with the last successful replacement winning. A failed or
+/// unwinding write cleans up its own staging file where the filesystem permits.
+///
+/// This provides atomic replacement on filesystems that support it. The containing directory
+/// is not synced, so replacement is not guaranteed to survive a system crash or power loss.
 ///
 /// # Errors
 ///
-/// Whatever `write` returns, or the file could not be created, flushed or renamed.
+/// Whatever `write` returns, or the staging file could not be created, flushed, synced or
+/// renamed. An error leaves the current target untouched by this write.
 pub fn write_atomically<T, E: From<TableError>>(
     path: &Path,
     write: impl FnOnce(&mut BufWriter<File>) -> Result<T, E>,
 ) -> Result<T, E> {
-    let tmp = temporary_path(path);
     let io = |e: io::Error| E::from(TableError::Io(e));
-    let result = (|| {
-        let mut out = BufWriter::with_capacity(1 << 20, File::create(&tmp).map_err(io)?);
-        let value = write(&mut out)?;
-        let file = out
-            .into_inner()
-            .map_err(|e| io(io::IntoInnerError::into_error(e)))?;
-        file.sync_all().map_err(io)?;
-        drop(file);
-        std::fs::rename(&tmp, path).map_err(io)?;
-        Ok(value)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    let (stage, file) = StagingPath::reserve(path).map_err(io)?;
+    // Declared after the path guard so the open handle closes first on error or unwind.
+    let mut out = BufWriter::with_capacity(1 << 20, file);
+    let value = write(&mut out)?;
+    let file = out
+        .into_inner()
+        .map_err(|e| io(io::IntoInnerError::into_error(e)))?;
+    file.sync_all().map_err(io)?;
+    drop(file);
+    stage.replace(path).map_err(io)?;
+    Ok(value)
+}
+
+struct StagingPath {
+    path: PathBuf,
+    published: bool,
+}
+
+impl StagingPath {
+    fn reserve(target: &Path) -> io::Result<(Self, File)> {
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+        const CREATE_ATTEMPTS: usize = 128;
+
+        let name = target.file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "output path needs a file name")
+        })?;
+        // A target that looks like a staging file still needs a distinct sibling.
+        let prefix = if name.as_encoded_bytes().starts_with(b".") {
+            "_tablekit"
+        } else {
+            ".tablekit"
+        };
+        let pid = std::process::id();
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        for _ in 0..CREATE_ATTEMPTS {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = target.with_file_name(format!("{prefix}-{pid}-{id}.tmp"));
+            match options.open(&path) {
+                Ok(file) => {
+                    return Ok((
+                        Self {
+                            path,
+                            published: false,
+                        },
+                        file,
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not reserve an unused staging file",
+        ))
     }
-    result
+
+    fn replace(mut self, target: &Path) -> io::Result<()> {
+        std::fs::rename(&self.path, target)?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for StagingPath {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 /// A table produced a batch at a time: by reading and decoding records, say. Every batch has
