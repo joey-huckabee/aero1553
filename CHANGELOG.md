@@ -19,6 +19,14 @@ shared behavior) holds at any compatible version pair. See
 
 ## [Unreleased]
 
+### Changed
+
+- **tablekit 0.12.1 vendored** (`L3-RS-002`), from 0.12.0: tablekit 0.7.1, tablekit-csv
+  0.8.1, tablekit-parquet 0.12.1. Its fixes are to tablekit's own atomic file writer and
+  `CsvWriter` error handling, neither of which aero1553 calls, so no output changes: 72
+  decodes (four golden recordings, six flag sets, CSV and both Parquet profiles) and every
+  `sql` statement are byte for byte those of 5.14.0.
+
 ## [5.14.0] — 2026-12-20
 
 Parquet for a data lake. `decode --parquet-profile impala|iceberg` types the file for Impala

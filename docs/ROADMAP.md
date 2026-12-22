@@ -56,7 +56,7 @@ read.
 ## tablekit follow-ups
 
 Parquet output came from `tablekit-parquet` 0.8.0 (tablekit 0.8.1) in 5.12.0. Since then
-tablekit has shipped what this section asked of it, and aero1553 vendors tablekit 0.12.0
+tablekit has shipped what this section asked of it, and aero1553 vendors tablekit 0.12.1
 with its Parquet output byte for byte unchanged. Two of the new capabilities are not used
 yet:
 

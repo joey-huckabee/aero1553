@@ -1352,11 +1352,15 @@ fn quote_in_place(out: &mut Vec<u8>, start: usize, quotes: usize) {
 }
 
 /// Writes a table as CSV in one or more batches: the header first, then each batch's rows.
+///
+/// After a sink write error, the writer rejects further rows, batches and
+/// finalization without issuing more writes or flushes to the sink.
 pub struct CsvWriter<W: Write> {
     out: W,
     format: CsvFormat,
     buffer: Vec<u8>,
     rows: u64,
+    failed: bool,
 }
 
 impl<W: Write> CsvWriter<W> {
@@ -1378,6 +1382,7 @@ impl<W: Write> CsvWriter<W> {
             format,
             buffer,
             rows: 0,
+            failed: false,
         })
     }
 
@@ -1385,9 +1390,11 @@ impl<W: Write> CsvWriter<W> {
     ///
     /// # Errors
     ///
-    /// [`TableError::SchemaMismatch`] if its columns differ from the header's, or the output
-    /// failed.
+    /// [`TableError::SchemaMismatch`] if its columns differ from the header's,
+    /// [`TableError::Io`] if writing fails, or [`TableError::Format`] if a previous
+    /// sink write failed.
     pub fn write(&mut self, batch: &Batch) -> Result<(), TableError> {
+        self.check_output()?;
         let found = batch.schema();
         if found != self.format.schema {
             return Err(TableError::SchemaMismatch {
@@ -1411,8 +1418,7 @@ impl<W: Write> CsvWriter<W> {
             };
             if out.len() >= FLUSH_AT {
                 if let Err(e) = self.out.write_all(&out) {
-                    self.buffer = out;
-                    return Err(e.into());
+                    return Err(self.output_error(e));
                 }
                 out.clear();
             }
@@ -1426,49 +1432,74 @@ impl<W: Write> CsvWriter<W> {
     ///
     /// # Errors
     ///
-    /// As [`CsvFormat::row`], or the output failed.
+    /// As [`CsvFormat::row`], or a sink write failed on this or an earlier call.
     // HOT PATH: per row.
     pub fn write_row(&mut self, row: &[Value<'_>]) -> Result<(), TableError> {
+        self.check_output()?;
         self.format.row(&mut self.buffer, row)?;
-        self.rows += 1;
-        if self.buffer.len() >= FLUSH_AT {
-            self.out.write_all(&self.buffer)?;
-            self.buffer.clear();
-        }
-        Ok(())
+        self.finish_row()
     }
 
     /// Appends one row written a cell at a time by `cells` (see [`RowWriter`]).
     ///
     /// # Errors
     ///
-    /// As [`RowWriter::finish`] (the row is not written), or the output failed.
+    /// As [`RowWriter::finish`], or a sink write failed on this or an earlier call.
+    /// A previous sink failure prevents the callback from running.
     // HOT PATH: per row.
     pub fn write_row_with(
         &mut self,
         cells: impl FnOnce(&mut RowWriter<'_, '_>),
     ) -> Result<(), TableError> {
+        self.check_output()?;
         let mut row = self.format.begin_row(&mut self.buffer);
         cells(&mut row);
         row.finish()?;
-        self.rows += 1;
-        if self.buffer.len() >= FLUSH_AT {
-            self.out.write_all(&self.buffer)?;
-            self.buffer.clear();
-        }
-        Ok(())
+        self.finish_row()
     }
 
     /// Writes what is buffered and returns the output, and how many rows were written.
     ///
     /// # Errors
     ///
-    /// The output failed.
+    /// Writing or flushing the sink failed, or an earlier sink write failed.
     pub fn finish(mut self) -> Result<(W, u64), TableError> {
+        self.check_output()?;
         self.out.write_all(&self.buffer)?;
         self.out.flush()?;
         Ok((self.out, self.rows))
     }
+    // HOT PATH: per row.
+    fn finish_row(&mut self) -> Result<(), TableError> {
+        if self.buffer.len() >= FLUSH_AT {
+            if let Err(error) = self.out.write_all(&self.buffer) {
+                return Err(self.output_error(error));
+            }
+            self.buffer.clear();
+        }
+        self.rows += 1;
+        Ok(())
+    }
+
+    // HOT PATH: checked once per public write.
+    fn check_output(&self) -> Result<(), TableError> {
+        if self.failed {
+            Err(failed_output())
+        } else {
+            Ok(())
+        }
+    }
+
+    #[cold]
+    fn output_error(&mut self, error: std::io::Error) -> TableError {
+        self.failed = true;
+        error.into()
+    }
+}
+
+#[cold]
+fn failed_output() -> TableError {
+    TableError::Format("CSV writer cannot continue after a sink write failed".into())
 }
 
 /// Formats rows `row..rows` of `columns` into `out`, stopping after the row that takes `out`

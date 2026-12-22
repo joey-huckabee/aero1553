@@ -111,7 +111,7 @@ which a Rust install on Windows has already.
 - **To move to a new tablekit tag**, with a local clone that can read it:
 
   ```bash
-  python3 scripts/vendor-tablekit.py update ../tablekit v0.12.0
+  python3 scripts/vendor-tablekit.py update ../tablekit v0.12.1
   (cd rust && cargo update -p tablekit-csv -p tablekit -p tablekit-parquet) && (cd python/native && cargo update -w)
   ```
 
