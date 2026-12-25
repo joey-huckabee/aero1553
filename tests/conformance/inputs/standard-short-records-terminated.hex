@@ -1,0 +1,18 @@
+# Eight 4-word Standard records: broadcast mode commands with no data
+# word (Type 0x0401, wc=4; counter i; Command 0xF801, RT 31 mode code 1).
+# A record this short cannot be IRIG, which needs five words. Locks
+# L2-DEC-015's short-record evidence: auto-detection must choose Standard
+# and keep all eight rows. Before 5.14.1 the IRIG scorer read the next
+# record's Type Word as a Command Word, chose IRIG 7 to 0, and lost every
+# record to resync.
+# Followed by the terminator.
+
+01040000010001F8
+01040000020001F8
+01040000030001F8
+01040000040001F8
+01040000050001F8
+01040000060001F8
+01040000070001F8
+01040000080001F8
+0000

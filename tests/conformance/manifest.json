@@ -139,6 +139,34 @@
       "expected": "expected/standard-timestamps.csv"
     },
     {
+      "name": "standard-short-records-auto",
+      "input": "inputs/standard-short-records.hex",
+      "expected": "expected/standard-short-records.csv"
+    },
+    {
+      "name": "standard-short-records-terminated-auto",
+      "input": "inputs/standard-short-records-terminated.hex",
+      "expected": "expected/standard-short-records.csv"
+    },
+    {
+      "name": "standard-short-records-auto-strict",
+      "input": "inputs/standard-short-records-terminated.hex",
+      "args": [
+        "--strict"
+      ],
+      "expected": "expected/standard-short-records.csv"
+    },
+    {
+      "name": "standard-short-records-forced-strict",
+      "input": "inputs/standard-short-records-terminated.hex",
+      "args": [
+        "--input-time-format",
+        "standard",
+        "--strict"
+      ],
+      "expected": "expected/standard-short-records.csv"
+    },
+    {
       "name": "bus-b",
       "input": "inputs/bus-b.hex",
       "expected": "expected/bus-b.csv"

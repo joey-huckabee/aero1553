@@ -19,6 +19,19 @@ shared behavior) holds at any compatible version pair. See
 
 ## [Unreleased]
 
+### Fixed
+
+- **A Standard recording that began with short records decoded to nothing**
+  (`L2-DEC-015`). Four-word records -- broadcast mode commands without a data
+  word -- cannot be IRIG, but auto-detection scored them as IRIG: the IRIG
+  candidate read the next record's Type Word as its Command Word. With eight
+  such records first, the file was taken as IRIG, every record was rejected
+  as too short, and the decode wrote no rows and exited 0. Each candidate
+  now reads only inside its record, and a record too short for IRIG counts
+  as strong evidence for Standard, weighted like one perfect IRIG record, so
+  one corrupt word count cannot turn a good IRIG file Standard. Detection is
+  unchanged for every existing conformance input and golden recording.
+
 ### Changed
 
 - **tablekit 0.12.1 vendored** (`L3-RS-002`), from 0.12.0: tablekit 0.7.1, tablekit-csv
