@@ -643,6 +643,13 @@ fn classify_confidence(max_score: i32, margin: i32) -> DetectionConfidence {
     }
 }
 
+/// What one record shorter than IRIG's minimum adds to the Standard score
+/// (L2-DEC-015). Such a record cannot be IRIG -- the reader rejects it under
+/// IRIG -- so it is strong evidence, weighted as a perfect IRIG record is, and
+/// not proof: a single corrupt word count among clean IRIG records must not
+/// turn the file Standard.
+const SHORT_RECORD_STANDARD_SCORE: i32 = 5;
+
 /// Per-record scoring extracted from the previous single-record
 /// detector. Returns `(irig_delta, std_delta)` — the score contribution
 /// from this record toward each candidate format.
@@ -651,11 +658,19 @@ fn classify_confidence(max_score: i32, margin: i32) -> DetectionConfidence {
 /// `2` + range validity: `1`). Standard can score up to `+4` per
 /// record (T/R: `2` + WC plausibility: `2`; no range-validity bonus
 /// because the Standard timestamp is a raw 32-bit counter with no
-/// semantic field bounds to check against).
+/// semantic field bounds to check against), or
+/// [`SHORT_RECORD_STANDARD_SCORE`] for a record too short to be IRIG, which
+/// then scores nothing for IRIG. Each candidate reads only inside the record's
+/// declared length, never the next record's words.
 fn score_single_record(data: &[u8], offset: usize, type_word: TypeWord) -> (i32, i32) {
+    if type_word.word_count() < MIN_RECORD_WORDS {
+        return (0, SHORT_RECORD_STANDARD_SCORE);
+    }
+    let end = offset.saturating_add(usize::from(type_word.word_count()) * 2);
+    let record = data.get(..end.min(data.len())).unwrap_or(data);
     (
-        score_irig_candidate(data, offset, type_word),
-        score_standard_candidate(data, offset, type_word),
+        score_irig_candidate(record, offset, type_word),
+        score_standard_candidate(record, offset, type_word),
     )
 }
 
@@ -1378,6 +1393,63 @@ mod tests {
         // Confirm we're in the L2-DEC-016 ambiguous region.
         assert!(max_score < CONFIDENCE_FLOOR || margin < MIN_MARGIN);
         assert_eq!(out.confidence, DetectionConfidence::Ambiguous);
+    }
+
+    /// A 4-word Standard broadcast mode command without a data word: Type
+    /// 0x0401 (wc=4), the counter `i`, and Command 0xF801 (RT 31, mode code 1).
+    fn short_standard_record(i: u16) -> Vec<u8> {
+        [0x0401_u16, 0, i, 0xF801]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect()
+    }
+
+    /// Records too short to be IRIG are strong evidence for Standard: eight
+    /// of them are decisive, with or without the terminator after them, and
+    /// no candidate reads the next record's words as its Command Word (the
+    /// review's case: IRIG once won it 7 to 0, and the reader then lost every
+    /// record to resync).
+    /// Requirements: L2-DEC-015, L2-DEC-016
+    #[test]
+    fn probe_short_standard_records_are_decisive_for_standard() {
+        let mut data: Vec<u8> = (1..=8).flat_map(short_standard_record).collect();
+        for terminated in [false, true] {
+            if terminated {
+                data.extend_from_slice(&TERMINATOR_TYPE_WORD.to_le_bytes());
+            }
+            let out = probe_timestamp_format(&data, 0, 8);
+            assert_eq!(out.format, TimestampFormat::Standard, "{out:?}");
+            assert_eq!(out.records_probed, 8);
+            assert_eq!((out.irig_score, out.std_score), (0, 40));
+            assert_eq!(out.confidence, DetectionConfidence::Decisive);
+        }
+        // One alone is still the better guess, but not a decisive one.
+        let one = probe_timestamp_format(&short_standard_record(1), 0, 8);
+        assert_eq!(
+            (one.format, one.confidence),
+            (TimestampFormat::Standard, DetectionConfidence::Marginal)
+        );
+    }
+
+    /// A short record is weighted, not proof: one corrupt word count among
+    /// clean IRIG records leaves the file IRIG, decisively.
+    /// Requirements: L2-DEC-015
+    #[test]
+    fn probe_one_short_record_does_not_overturn_irig() {
+        let irig = irig_record_bytes();
+        let mut data = Vec::new();
+        for i in 0..8 {
+            if i == 3 {
+                data.extend_from_slice(&short_standard_record(1));
+            } else {
+                data.extend_from_slice(&irig);
+            }
+        }
+        let out = probe_timestamp_format(&data, 0, 8);
+        assert_eq!(out.records_probed, 8);
+        assert_eq!(out.format, TimestampFormat::Irig, "{out:?}");
+        assert_eq!(out.irig_score, 35);
+        assert_eq!(out.confidence, DetectionConfidence::Decisive);
     }
 
     /// Requirements: L2-DEC-015

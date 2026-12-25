@@ -213,13 +213,14 @@ When `input_time_format = "auto"` (the default), the decoder probes the Command 
 
 **Multi-record probe (L2-DEC-015).** The probe walks up to *N* records by default (configurable via `decode.detect_records` in TOML or `--detect-records N` on the CLI, range `1..=32`, default `8`) and aggregates per-record scoring across the set. Probing multiple records strengthens detection on borderline files where the first record alone scores ambiguously — for example, a `wc=7` record whose Command Word happens to look plausible at both candidate offsets — and a later record whose Cmd Word position only fits one format disambiguates the call.
 
-**Per-record scoring signals** (max `+5` IRIG / `+4` Standard per record):
+**Per-record scoring signals** (max `+5` IRIG / `+4` Standard per record, `+5` Standard for a record too short to be IRIG). Each candidate reads only inside the record's declared length; a Command Word position past the record's end scores nothing, never the next record's words:
 
 | Signal | IRIG | Standard | Notes |
 |--------|------|----------|-------|
 | T/R consistency: the candidate Cmd Word's direction matches the Type Word's expected message-type direction (`BC_TO_RT` → Receive; `RT_TO_BC` → Transmit) | +2 | +2 | Only fires for type codes `0x02` and `0x04`; other types skip this signal. |
 | Word-count plausibility: `tw.word_count − overhead == cmd.data_word_count` | +2 | +2 | IRIG overhead = 6, Standard overhead = 5. |
 | IRIG range validity: hour < 24, minute < 60, second < 60 | +1 | — | IRIG-only; Standard's 32-bit counter has no semantic fields to range-check. (The microsecond high nibble is not scored — masked to 4 bits it is always below 16, so testing it could never fail.) |
+| Too short for IRIG: `tw.word_count < 5` (a four-word Standard record, such as a broadcast mode command without a data word) | 0 | +5 | Replaces the signals above for that record. The reader rejects such a record under IRIG, so it is strong evidence for Standard, weighted like one perfect IRIG record rather than taken as proof: one corrupt word count among clean IRIG records cannot turn the file Standard. |
 
 **Confidence classification (L2-DEC-016).** The aggregate score is classified into one of three buckets:
 
