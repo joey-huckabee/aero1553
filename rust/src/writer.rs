@@ -31,6 +31,8 @@ use tablekit_csv::{
     CellFormat, CsvFormat, CsvOptions, LineEnding, TextBuilder, UnguardedRowWriter,
 };
 
+#[cfg(windows)]
+mod no_replace_windows;
 #[cfg(feature = "parquet")]
 mod parquet;
 #[cfg(feature = "parquet")]
@@ -239,64 +241,110 @@ enum CommitMode {
 
 /// What a `NoReplace` commit did.
 enum NoReplaceOutcome {
-    /// The destination now holds the temp file's contents.
-    Committed,
+    /// The destination now holds the temp file's contents. `temp_remains` is
+    /// true when the mechanism published a second name for the temp file (a
+    /// hard link) rather than moving it, so the temp is still to be removed.
+    Committed { temp_remains: bool },
     /// The destination already existed. Nothing was written to it.
     Exists,
     /// The commit failed for a reason other than the destination existing.
     Failed(io::Error),
 }
 
-/// Move `temp` onto `dest` without ever replacing an existing file.
+/// Move `temp` onto `dest` without ever replacing an existing file
+/// (L2-WRT-023): the file is either published, complete, under `dest` in one
+/// atomic step, or refused because `dest` is taken. There is no third way.
 ///
-/// Two mechanisms, in order of preference:
+/// - **Windows:** `MoveFileExW` with no flags (`no_replace_windows.rs`), a
+///   rename that refuses an existing destination, on every filesystem.
+/// - **Everywhere else:** `link(2)`, which fails `EEXIST` on a taken name.
+///   A filesystem that cannot link -- FAT, exFAT, some network shares -- has
+///   no atomic non-replacing commit this crate can reach, so the commit
+///   fails closed rather than risk another process's file
+///   ([`links_unsupported`]); [`check_no_clobber_supported`] reports that
+///   before the decode. (`renameat2(RENAME_NOREPLACE)` would need `unsafe`
+///   on POSIX and a kernel and filesystem that support it; it is not used.)
 ///
-/// 1. **`hard_link` + unlink.** `link(2)` — and `CreateHardLinkW`, which is
-///    what `std::fs::hard_link` calls on Windows — fails with `EEXIST` /
-///    `ERROR_ALREADY_EXISTS` when the destination exists, and otherwise
-///    publishes the *complete* file under its final name in one atomic step.
-///    A concurrent reader watching for the destination therefore never sees a
-///    partial or empty file, exactly as with the replacing rename.
-/// 2. **Exclusive-create reservation, then a replacing rename.** Hard links do
-///    not exist on FAT/exFAT and are refused by some network filesystems, so
-///    the link can fail for reasons that have nothing to do with the
-///    destination. `create_new` claims the name atomically — one of two racing
-///    processes wins it — and the rename that follows overwrites only *our own*
-///    zero-byte reservation. The narrow cost is that the destination is briefly
-///    an empty file, which is why this is the fallback and not the primary.
-///
-/// Note that `std::fs::rename` cannot implement this on its own in either
-/// direction: it replaces on POSIX and on Windows alike, and the no-replace
-/// syscalls that do exist (`renameat2(RENAME_NOREPLACE)`, `MoveFileExW` with no
-/// flags) are reachable only through a `libc`/`windows-sys` dependency this
-/// crate does not have and will not add.
+/// Until 5.14.1 a link failure fell back to an exclusive-create reservation
+/// and a replacing rename. Between the two another process could replace the
+/// reservation, and the rename -- or the cleanup after a failed one -- then
+/// destroyed its file.
 fn commit_no_replace(temp: &Path, dest: &Path) -> NoReplaceOutcome {
-    match std::fs::hard_link(temp, dest) {
-        Ok(()) => NoReplaceOutcome::Committed,
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => NoReplaceOutcome::Exists,
-        Err(_) => reserve_then_rename(temp, dest),
+    #[cfg(windows)]
+    {
+        match no_replace_windows::move_no_replace(temp, dest) {
+            Ok(()) => NoReplaceOutcome::Committed {
+                temp_remains: false,
+            },
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => NoReplaceOutcome::Exists,
+            Err(e) => NoReplaceOutcome::Failed(e),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        match hard_link(temp, dest) {
+            Ok(()) => NoReplaceOutcome::Committed { temp_remains: true },
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => NoReplaceOutcome::Exists,
+            Err(e) => NoReplaceOutcome::Failed(links_unsupported(dest, &e)),
+        }
     }
 }
 
-/// The fallback half of [`commit_no_replace`], split out so the primary path
-/// reads as three lines rather than three lines wrapped around a nested match.
-fn reserve_then_rename(temp: &Path, dest: &Path) -> NoReplaceOutcome {
-    match OpenOptions::new().write(true).create_new(true).open(dest) {
-        Ok(reservation) => {
-            drop(reservation);
-            match std::fs::rename(temp, dest) {
-                Ok(()) => NoReplaceOutcome::Committed,
-                Err(e) => {
-                    // Take the reservation back out. Leaving it would hand the
-                    // operator an empty CSV where the failure message says
-                    // nothing was written.
-                    let _ = std::fs::remove_file(dest);
-                    NoReplaceOutcome::Failed(e)
-                }
-            }
+/// `std::fs::hard_link`, which a test can make fail as a filesystem without
+/// hard links does ([`tests::without_hard_links`]).
+#[cfg(not(windows))]
+fn hard_link(original: &Path, link: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if tests::LINKS_UNSUPPORTED.with(std::cell::Cell::get) {
+        return Err(io::Error::from(io::ErrorKind::Unsupported));
+    }
+    std::fs::hard_link(original, link)
+}
+
+/// The error for a `--no-clobber` commit the filesystem cannot make atomic:
+/// what failed, and the operator's two ways out.
+#[cfg(not(windows))]
+fn links_unsupported(dest: &Path, cause: &io::Error) -> io::Error {
+    io::Error::new(
+        cause.kind(),
+        format!(
+            "--no-clobber needs a hard link to claim {} without replacing it, and \
+             this filesystem refused one ({}); FAT, exFAT and some network shares \
+             cannot link. Write the output to a filesystem that can, or drop \
+             --no-clobber",
+            crate::text::show(dest),
+            crate::text::escape_text(&cause.to_string()),
+        ),
+    )
+}
+
+/// Under `--no-clobber`, whether the directory `output` will be committed in
+/// can make the commit atomic and non-replacing (L2-WRT-023), checked before
+/// any record is decoded so a long decode is not thrown away at its last step.
+/// Links a fresh probe file in that directory to a second fresh name and
+/// removes both. Not needed on Windows, whose move works on any filesystem.
+///
+/// # Errors
+///
+/// [`MieError::WriterError`] when the probe cannot be created or linked.
+#[cfg(not(windows))]
+fn check_no_clobber_supported(output: &Path) -> MieResult<()> {
+    let writer_error = |source| MieError::WriterError {
+        destination: output.display().to_string(),
+        source,
+    };
+    let (probe, file) = create_exclusive_temp(output, || make_temp_path(output))
+        .map_err(|(_, e)| writer_error(e))?;
+    drop(file);
+    let linked = make_temp_path(output);
+    let result = hard_link(&probe, &linked);
+    let _ = std::fs::remove_file(&probe);
+    match result {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&linked);
+            Ok(())
         }
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => NoReplaceOutcome::Exists,
-        Err(e) => NoReplaceOutcome::Failed(e),
+        Err(e) => Err(writer_error(links_unsupported(output, &e))),
     }
 }
 
@@ -445,13 +493,13 @@ impl AtomicCsvFile {
                 self.committed = true;
             }
             CommitMode::NoReplace => match commit_no_replace(&self.temp_path, destination) {
-                NoReplaceOutcome::Committed => {
+                NoReplaceOutcome::Committed { temp_remains } => {
                     // The link mechanism leaves the temp behind on purpose: it
                     // published a second name for the same bytes rather than
                     // moving them. Unlinking is best effort — the destination
                     // is committed either way, and leaving `committed` false
                     // when the unlink fails just gives Drop a second attempt.
-                    self.committed = std::fs::remove_file(&self.temp_path).is_ok();
+                    self.committed = !temp_remains || std::fs::remove_file(&self.temp_path).is_ok();
                 }
                 NoReplaceOutcome::Exists => {
                     return Err(MieError::ClobberRefused {
@@ -1232,6 +1280,10 @@ fn preflight_output(output: &Path, split_errors: bool, opts: &WriteOptions) -> M
                 return Err(MieError::ClobberRefused { path: target });
             }
         }
+        // L2-WRT-023: every target shares this directory, so one probe answers
+        // whether any of their commits can be made without replacing.
+        #[cfg(not(windows))]
+        check_no_clobber_supported(output)?;
     }
     Ok(())
 }
@@ -2401,33 +2453,130 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(&partial);
     }
 
-    /// The fallback path, exercised directly. On a filesystem with no hard links
-    /// `commit_no_replace` reserves the name with `create_new` instead, and must
-    /// still refuse a taken one -- so both arms of the fallback are pinned, not
-    /// just the one this machine's filesystem happens to reach.
-    /// Requirements: L2-WRT-023, L3-RS-017
-    #[test]
-    fn reserve_then_rename_commits_and_refuses_like_the_link_path() {
-        let free = unique_path(".csv");
-        let temp = unique_path(".tmp");
-        std::fs::write(&temp, b"rows\n").unwrap();
-        match reserve_then_rename(&temp, &free) {
-            NoReplaceOutcome::Committed => {}
-            _ => panic!("a free destination must commit"),
-        }
-        assert_eq!(std::fs::read_to_string(&free).unwrap(), "rows\n");
+    #[cfg(not(windows))]
+    thread_local! {
+        /// Makes [`super::hard_link`] fail on this thread as on a filesystem
+        /// without hard links. Thread-local, so tests running beside each
+        /// other are unaffected; the commit runs on the calling thread.
+        pub(super) static LINKS_UNSUPPORTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
 
-        let temp2 = unique_path(".tmp");
-        std::fs::write(&temp2, b"other\n").unwrap();
-        match reserve_then_rename(&temp2, &free) {
-            NoReplaceOutcome::Exists => {}
-            _ => panic!("a taken destination must be refused"),
+    /// Run `f` as if the filesystem could not link.
+    #[cfg(not(windows))]
+    pub(super) fn without_hard_links<T>(f: impl FnOnce() -> T) -> T {
+        LINKS_UNSUPPORTED.with(|c| c.set(true));
+        let out = f();
+        LINKS_UNSUPPORTED.with(|c| c.set(false));
+        out
+    }
+
+    /// Where hard links fail for any reason but a taken name, a `--no-clobber`
+    /// commit fails closed (L2-WRT-023): to the destination and to the
+    /// `.partial` alike it publishes nothing, refuses with the reason and the
+    /// way out, leaves no temp file, and -- the review's case -- cannot destroy
+    /// a file another process put at the name. The fallback this replaced
+    /// claimed the name with an empty file and then renamed over it, so such a
+    /// file could be replaced or removed.
+    /// Requirements: L2-WRT-023, L3-RS-017
+    #[cfg(not(windows))]
+    #[test]
+    fn without_hard_links_no_clobber_fails_closed() {
+        for partial in [false, true] {
+            let dest = unique_path(".csv");
+            let target = if partial {
+                partial_path_for(&dest)
+            } else {
+                dest.clone()
+            };
+            let mut atomic = AtomicCsvFile::create(dest.clone())
+                .unwrap()
+                .no_clobber(true);
+            atomic.write_all(b"rows\n").unwrap();
+            let temp = atomic.temp_path.clone();
+            // Another process creates the name after the decision to write.
+            std::fs::write(&target, b"theirs\n").unwrap();
+            let err = without_hard_links(|| {
+                if partial {
+                    atomic.commit_partial().map(drop)
+                } else {
+                    atomic.commit()
+                }
+            })
+            .unwrap_err();
+            let text = err.to_string();
+            assert!(matches!(err, MieError::WriterError { .. }), "{text}");
+            assert!(text.contains("--no-clobber needs a hard link"), "{text}");
+            assert_eq!(
+                std::fs::read(&target).unwrap(),
+                b"theirs\n",
+                "their file survives"
+            );
+            assert!(!temp.exists(), "no temp left behind");
+            let _ = std::fs::remove_file(&target);
+
+            // Nobody else there: still nothing published.
+            let mut atomic = AtomicCsvFile::create(dest.clone())
+                .unwrap()
+                .no_clobber(true);
+            atomic.write_all(b"rows\n").unwrap();
+            assert!(
+                without_hard_links(|| {
+                    if partial {
+                        atomic.commit_partial().map(drop)
+                    } else {
+                        atomic.commit()
+                    }
+                })
+                .is_err()
+            );
+            assert!(
+                !target.exists(),
+                "nothing published, not even an empty file"
+            );
         }
-        // Refused, so the destination still holds the first writer's bytes and
-        // no zero-byte reservation was left in its place.
-        assert_eq!(std::fs::read_to_string(&free).unwrap(), "rows\n");
-        let _ = std::fs::remove_file(&free);
-        let _ = std::fs::remove_file(&temp2);
+    }
+
+    /// The early report: under `--no-clobber`, a directory that cannot link is
+    /// refused by the pre-flight, before a message is pulled, so a long decode
+    /// is never thrown away at its commit; and the probe leaves nothing behind.
+    /// Without `--no-clobber` nothing is probed.
+    /// Requirements: L2-WRT-023
+    #[cfg(not(windows))]
+    #[test]
+    fn without_hard_links_no_clobber_is_refused_before_decoding() {
+        let dir = std::env::temp_dir().join(format!(
+            "aero1553-probe-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("out.csv");
+        let opts = |no_clobber| WriteOptions {
+            no_clobber,
+            ..WriteOptions::default()
+        };
+        let pulled = std::cell::Cell::new(0);
+        let messages = || {
+            std::iter::from_fn(|| {
+                pulled.set(pulled.get() + 1);
+                None
+            })
+        };
+        let err =
+            without_hard_links(|| write_csv(messages(), Some(&dest), opts(true))).unwrap_err();
+        assert!(err.to_string().contains("FAT, exFAT"), "{err}");
+        assert_eq!(pulled.get(), 0, "refused before the first record");
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            0,
+            "nothing left in the directory"
+        );
+        // With links, and without --no-clobber, the same run succeeds.
+        write_csv(messages(), Some(&dest), opts(true)).unwrap();
+        std::fs::remove_file(&dest).unwrap();
+        without_hard_links(|| write_csv(messages(), Some(&dest), opts(false))).unwrap();
+        assert!(dest.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Requirements: L2-WRT-014

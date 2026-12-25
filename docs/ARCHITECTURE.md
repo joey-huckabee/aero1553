@@ -300,9 +300,9 @@ commit_onto(target)          ← ONE routine, both entry points (L3-WRT-005)
               │           and non-replacing; ERROR_ALREADY_EXISTS is the
               │           refusal. Works on FAT. No fallback needed.
               └── POSIX:  link(2) (fails EEXIST) then unlink the temp;
-                          on a filesystem with no hard links, fall back
-                          to an O_EXCL reservation plus a rename over
-                          our own zero-byte file.
+                          on a filesystem with no hard links (FAT, exFAT,
+                          some shares) fail closed: a writer error, found
+                          by a pre-flight link probe before decoding.
 ```
 
 The atomic temp+rename is what guarantees a crash or kill mid-decode never produces a half-written destination file. The output destination is touched exactly once, by the final move, and only when decoding completed cleanly. The L2-WRT-015 cleanup path also covers strict-mode errors raised during decoding — the temp file is unlinked before the exception propagates.
