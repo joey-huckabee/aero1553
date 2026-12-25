@@ -39,7 +39,7 @@ open(sys.argv[2], "wb").write(bytes.fromhex(digits))
 EOF
 
 truncate -s 32M "$work/fat.img"
-mkfs.vfat -q "$work/fat.img"
+mkfs.vfat "$work/fat.img" >/dev/null
 mkdir "$mnt"
 sudo mount -o "loop,uid=$(id -u),gid=$(id -g)" "$work/fat.img" "$mnt"
 
