@@ -60,13 +60,17 @@ default = ["parquet"]
 parquet = ["dep:tablekit-parquet"]
 
 # Lint policy lives here so plain `cargo build` / `cargo clippy` enforce it, not
-# just the CI flags. All three pass clean today; they formalize practices the
+# just the CI flags. All of them pass clean today; they formalize practices the
 # crate already follows (the CI `clippy -- -D warnings` gate still applies on
 # top of these).
 [lints.rust]
 # Require an explicit `unsafe {}` block for unsafe operations inside an
 # `unsafe fn` (warn-by-default in edition 2024; denied here).
 unsafe_op_in_unsafe_fn = "deny"
+# No `unsafe` outside the one module that needs it: `writer/no_replace_windows.rs`,
+# whose `MoveFileExW` call is the only way to a non-replacing move on Windows
+# (L2-WRT-023). That module allows it; anywhere else is a review decision.
+unsafe_code = "deny"
 # Flag `pub` items that aren't reachable from the crate root — they should be
 # `pub(crate)`. Keeps the public API surface intentional.
 unreachable_pub = "deny"

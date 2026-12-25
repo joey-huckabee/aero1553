@@ -357,7 +357,9 @@ be added without classifying it on both sides.
   answer and the rename another process can create the destination, and a replacing rename then
   destroys it. Every commit target -- destination, errors file, and the `.partial` of each --
   goes through an atomic **non-replacing** move under `--no-clobber` (`MoveFileExW` with no
-  flags on Win32; `link(2)` plus an exclusive-create fallback everywhere else). Keep the
+  flags on Win32, in `writer/no_replace_windows.rs`, the crate's only `unsafe`; `link(2)`
+  everywhere else, failing closed where the filesystem cannot link -- never a
+  reserve-then-rename, which can destroy another process's file). Keep the
   pre-flight as an early, friendlier report; don't mistake it for the guarantee. The pre-flight
   checks every path the options *could* commit (`commit_targets`: destination, errors file with
   `--separate-errors`, and the `.partial` of each with `--allow-partial`) without predicting

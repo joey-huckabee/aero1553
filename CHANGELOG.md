@@ -21,6 +21,19 @@ shared behavior) holds at any compatible version pair. See
 
 ### Fixed
 
+- **`--no-clobber` could destroy another process's file** (`L2-WRT-023`,
+  `L3-RS-017`). Where a hard link failed -- FAT, exFAT, some network shares --
+  the commit fell back to claiming the name with an empty file and then
+  renaming over it. Between the two another process could replace that empty
+  file, and the rename, or the cleanup after a failed one, destroyed it.
+  - **Windows** now commits with `MoveFileExW` and no replace flag, a rename
+    that refuses an existing name on every filesystem, FAT and exFAT
+    included, and never shows an empty file. It is declared by hand (no new
+    crate) in `writer/no_replace_windows.rs`, the crate's only `unsafe` code;
+    the crate now denies `unsafe_code` everywhere else.
+  - **Elsewhere** a filesystem without hard links fails closed: the decode is
+    refused before the first record, exit 1, with the two ways out (another
+    filesystem, or no `--no-clobber`). Without `--no-clobber` nothing changes.
 - **A Standard recording that began with short records decoded to nothing**
   (`L2-DEC-015`). Four-word records -- broadcast mode commands without a data
   word -- cannot be IRIG, but auto-detection scored them as IRIG: the IRIG
