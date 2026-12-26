@@ -792,6 +792,33 @@ jobs:
         # quietly failed cannot turn into a smaller "full" pass.
         run: python tests/conformance/run.py
 
+  no-clobber-fat:
+    # L2-WRT-023 on a real filesystem without hard links: the kernel's FAT
+    # driver, mounted from an image. `--no-clobber` must be refused before the
+    # decode and leave nothing behind; without the flag the decode must write
+    # there as anywhere else (scripts/no-clobber-fat-check.sh).
+    name: --no-clobber on a FAT filesystem
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+
+      - name: Install mkfs.vfat
+        run: sudo apt-get install -y --no-install-recommends dosfstools
+
+      - name: Build the binary
+        working-directory: rust
+        run: cargo build --locked --no-default-features
+
+      - name: Run the FAT check
+        run: bash scripts/no-clobber-fat-check.sh rust/target/debug/aero1553
+
   repo-hygiene:
     name: Repo hygiene (pre-commit backstop)
     runs-on: ubuntu-latest
