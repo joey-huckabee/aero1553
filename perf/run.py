@@ -180,42 +180,53 @@ def within(gate: dict[str, Any], ratio: float) -> bool:
     )
 
 
-def judge_gate(
+def settle(trials: list[dict[str, Any]], confirm: int) -> None:
+    """Judge each trial, confirming every one over its limit first.
+
+    A trial is a gate's first rounds (``raw``, per-round ratios) and a
+    ``factor`` its ratios are scaled by: 1, or the self-test's slowdown --
+    scaling a round's ratio is what slowing its numerator's run by that factor
+    gives the gate. A trial over its limit gets ``confirm`` more rounds and is
+    judged on the median of them all: seven rounds land over a limit by luck
+    now and then, a real regression stays over however many are taken. The
+    confirmations run after every trial's first rounds, so a runner that slowed
+    down for one gate has had minutes to recover. Only a failure is confirmed,
+    so a passing run costs what it did."""
+    for t in trials:
+        t["first_ratio"] = statistics.median(r * t["factor"] for r in t["raw"])
+        t["first_rounds"] = len(t["raw"])
+        t["confirmed"] = not within(t["gate"], t["first_ratio"]) and confirm > 0
+    for t in trials:
+        if t["confirmed"]:
+            t["raw"] += paired_ratio(t["numerator"], t["denominator"], confirm, t["seed"] + 1000)
+    for t in trials:
+        t["rounds"] = [r * t["factor"] for r in t["raw"]]
+        t["ratio"] = statistics.median(t["rounds"])
+        t["ok"] = within(t["gate"], t["ratio"])
+
+
+def trial(
     gate: dict[str, Any],
     numerator: Callable[[], float],
     denominator: Callable[[], float],
     rounds: int,
-    confirm: int,
     seed: int,
 ) -> dict[str, Any]:
-    """Time a gate in ``rounds`` interleaved pairs; if their median is over the
-    limit, time ``confirm`` more pairs and judge on the median of them all.
-
-    A shared runner's ratios are noisy enough that seven rounds land over a
-    limit by luck now and then, while a real regression stays over it however
-    many rounds are taken. Confirming only a failure keeps a passing run as
-    cheap as before."""
-    ratios = paired_ratio(numerator, denominator, rounds, seed)
-    first = statistics.median(ratios)
-    confirmed = not within(gate, first) and confirm > 0
-    if confirmed:
-        ratios += paired_ratio(numerator, denominator, confirm, seed + 1000)
-    ratio = statistics.median(ratios)
+    """A gate's first ``rounds`` interleaved pairs, unscaled, for ``settle``."""
     return {
-        "ratio": ratio,
-        "rounds": ratios,
-        "first_ratio": first,
-        "first_rounds": rounds,
-        "confirmed": confirmed,
-        "ok": within(gate, ratio),
+        "gate": gate,
+        "numerator": numerator,
+        "denominator": denominator,
+        "seed": seed,
+        "factor": 1.0,
+        "raw": paired_ratio(numerator, denominator, rounds, seed),
     }
 
 
-def slowed(run: Callable[[], float], factor: float) -> Callable[[], float]:
-    """``run`` reporting ``factor`` times its time: a uniform regression, for
-    the self-test. Scaling the measured time rather than sleeping gives the
-    gate the same numbers at no cost in wall time."""
-    return lambda: run() * factor
+def verdict(t: dict[str, Any]) -> dict[str, Any]:
+    """A settled trial's report fields."""
+    keys = ("ratio", "rounds", "first_ratio", "first_rounds", "confirmed", "ok")
+    return {k: t[k] for k in keys}
 
 
 def time_import(lib: str, repeat: int) -> list[float]:
@@ -435,31 +446,34 @@ def main() -> int:
 
     # Gates.
     gates = json.loads((PERF / "gates.json").read_text(encoding="utf-8"))["gates"]
-    gate_results = []
-    for index, gate in enumerate(gates):
-        best_ratio = results[gate["numerator"]]["best"] / results[gate["denominator"]]["best"]
-        numerator, denominator = once[gate["numerator"]], once[gate["denominator"]]
-        result = judge_gate(
-            gate, numerator, denominator, args.gate_rounds, args.confirm_rounds, seed=index
-        )
-        result = {**gate, **result, "best_ratio": best_ratio}
-        if args.selftest_overshoot is not None:
-            # Aim past the limit by the overshoot, from where this runner put
-            # the ratio: a fixed slowdown would cross the limit on one CPU type
-            # and not another, and test the runner rather than the gate.
-            over = 1 + args.selftest_overshoot
-            target = gate["max"] * over if "max" in gate else gate["min"] / over
-            factor = target / result["ratio"]
-            injected = judge_gate(
-                gate,
-                slowed(numerator, factor),
-                denominator,
-                args.gate_rounds,
-                args.confirm_rounds,
-                seed=index + 2000,
-            )
-            result["selftest"] = {"target": target, "factor": factor, **injected}
-        gate_results.append(result)
+    once_of = [(once[g["numerator"]], once[g["denominator"]]) for g in gates]
+    trials = [trial(g, *once_of[i], args.gate_rounds, seed=i) for i, g in enumerate(gates)]
+    settle(trials, args.confirm_rounds)
+    gate_results = [
+        {
+            **g,
+            **verdict(t),
+            "best_ratio": results[g["numerator"]]["best"] / results[g["denominator"]]["best"],
+        }
+        for g, t in zip(gates, trials, strict=True)
+    ]
+    if args.selftest_overshoot is not None:
+        # Each gate's numerator slowed so the ratio sits the overshoot beyond
+        # the limit. The slowdown is aimed from where this runner put the
+        # ratio, over every round taken of the gate: a fixed one would cross
+        # the limit on one CPU type and not another, and one set of seven can
+        # be a slow phase of the runner that leaves the aim short.
+        over = 1 + args.selftest_overshoot
+        injected = []
+        for i, (g, t) in enumerate(zip(gates, trials, strict=True)):
+            new = trial(g, *once_of[i], args.gate_rounds, seed=i + 2000)
+            target = g["max"] * over if "max" in g else g["min"] / over
+            new["factor"] = target / statistics.median(t["raw"] + new["raw"])
+            new["target"] = target
+            injected.append(new)
+        settle(injected, args.confirm_rounds)
+        for result, t in zip(gate_results, injected, strict=True):
+            result["selftest"] = {"target": t["target"], "factor": t["factor"], **verdict(t)}
 
     shutil.rmtree(scratch, ignore_errors=True)
 

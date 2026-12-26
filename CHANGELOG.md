@@ -49,7 +49,8 @@ shared behavior) holds at any compatible version pair. See
 
 - **A performance gate over its limit is confirmed before it fails**
   (`perf/run.py`, `--confirm-rounds`, default 21). It is timed for 21 more
-  interleaved pairs and judged on the median of all 28; the report shows the
+  interleaved pairs and judged on the median of all 28, after every gate's
+  first rounds so a runner's slow phase has passed; the report shows the
   first seven's median beside the verdict. The Python CLI gate failed four
   times on one change with no change to what it times: over 42 CI runs its
   ratio followed the runner's CPU type (0.966 on an EPYC 9V74, 1.115 on an

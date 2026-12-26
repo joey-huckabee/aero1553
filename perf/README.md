@@ -102,17 +102,24 @@ and the runner's CPU count -- the default thread count depends on it.
 Seven rounds put the median within a few hundredths of where the runner holds
 it, and on some runner types that is where the limit is: a true ratio of 1.12
 against 1.15 lands over it by luck now and then, while a real regression stays
-over however many rounds are taken. Only a failure is confirmed, so a passing
-run costs what it did. The report gives the first seven's median beside the
+over however many rounds are taken. The confirmations run after every gate's
+first rounds rather than straight after the failing ones. A Windows runner was
+seen to slow down for a minute or more, failing the merge gate at 1.357 and
+then at 1.181 over 28 rounds when they ran back to back, and reading about 1.02
+straight after. Only a failure is confirmed, so a passing run costs what it
+did. The report gives the first seven's median beside the
 verdict whenever confirmation ran.
 
 **The self-test proves confirmation cannot hide a regression.**
 `--selftest-overshoot 0.10` runs each gate as usual, then makes its numerator
 slow enough that the ratio sits 10% beyond the limit (for a `min` gate, below
 it) and judges it again the same way. The run passes only if every gate
-catches it. The slowdown is aimed from where *this* runner put the ratio,
-since a fixed one would cross the limit on one CPU type and not on another. It
-scales the measured times rather than sleeping. `perf-selftest.yml` runs it on
+catches it. The slowdown is aimed from where *this* runner put the ratio over
+every round taken of that gate. A fixed slowdown would cross the limit on one
+CPU type and not on another, and an aim taken from one slow phase falls short
+(that was the merge gate above). It scales each round's ratio rather than
+sleeping, which gives the gate the same numbers as a numerator that much
+slower. `perf-selftest.yml` runs it on
 Linux and Windows whenever `perf/` changes, and by hand.
 
 Everything else is reported, not gated. To compare two builds directly,
