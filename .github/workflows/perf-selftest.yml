@@ -1,0 +1,74 @@
+name: Performance gate self-test
+
+# Proves the performance gates (perf/gates.json) still catch a regression.
+# perf/run.py --selftest-overshoot slows each gate's numerator until its ratio
+# sits 10% beyond the limit, judges the gate again exactly as an ordinary run
+# would (7 interleaved rounds, then 21 more because it is over), and passes
+# only if every gate fails. It guards the confirmation round: retiming a gate
+# that failed must forgive noise, never a real slowdown. Run when the suite
+# itself changes, or by hand.
+
+on:
+  pull_request:
+    paths:
+      - "perf/**"
+      - ".github/workflows/perf-selftest.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-selftest-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  selftest:
+    name: Gate self-test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/git
+            ~/.cargo/registry
+          key: cargo-perf-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock', 'python/native/Cargo.lock') }}
+          restore-keys: |
+            cargo-perf-${{ runner.os }}-
+
+      - name: Install uv and Python
+        uses: astral-sh/setup-uv@v10.2.0
+        with:
+          version: "0.12.20"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: python/uv.lock
+
+      - name: Install the package (builds the extension in release mode)
+        run: uv --directory python sync --locked
+
+      - name: Every gate catches a regression 10% beyond its limit
+        run: uv --directory python run python ../perf/run.py --repeat 2 --selftest-overshoot 0.10 --out ../perf-out
+
+      - name: Keep the report
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: perf-selftest-${{ runner.os }}
+          path: perf-out/
+          if-no-files-found: ignore
