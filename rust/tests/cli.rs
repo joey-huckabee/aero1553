@@ -3490,6 +3490,25 @@ fn standard_wraps_are_counted_before_the_filters() {
         // DELTA is the RT/MSG's own, so it agrees as well.
         assert_eq!(rows, rt1, "threads {threads}");
     }
+    // The default rendering reads no recording time, so the CLI leaves the
+    // stages that note it out of its pipeline; filtered, it is still the
+    // unfiltered decode's RT 1 rows.
+    let plain = |extra: &[&str]| {
+        let mut args: Vec<std::ffi::OsString> = vec!["decode".into(), input.clone().into()];
+        args.extend(["--input-time-format", "standard"].map(Into::into));
+        args.extend(extra.iter().map(Into::into));
+        let out = run(args);
+        assert_eq!(exit_code(&out), 0);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let all = plain(&[]);
+    let rt1: Vec<&str> = all
+        .lines()
+        .filter(|l| l.split(',').nth(1) == Some("1"))
+        .collect();
+    assert_eq!(rt1.len(), 2, "{all}");
+    let kept = plain(&["--include-rts", "1"]);
+    assert_eq!(kept.lines().skip(1).collect::<Vec<_>>(), rt1);
 }
 
 /// A run whose filters drop every record refuses the time settings an

@@ -21,6 +21,24 @@ shared behavior) holds at any compatible version pair. See
 
 ### Fixed
 
+- **A CLI decode to CSV got slower in 5.13.0** (`L2-WRT-030`). Every CLI decode
+  and merge ran two pipeline stages that note the recording's time (its
+  first timestamp and a Standard counter's wraps) on the calling thread, the
+  one a decode waits on. Only Parquet and a calendar CSV (`iso` / `dom`) read
+  it. Any other CSV now leaves those stages out. Instructions per run on the
+  460,575-record golden recording (`perf stat`), every output byte-identical:
+
+  | Run | 5.14.0 | Now |
+  |---|---:|---:|
+  | `decode` (5.12.0: 1,310 M) | 1,370 M | 1,321 M (-3.6%) |
+  | `decode --include-rts 1,2,3` | 666 M | 655 M (-1.5%) |
+  | `decode --separate-errors` | 1,374 M | 1,324 M (-3.6%) |
+  | `decode` of two files (merge) | 2,584 M | 2,499 M (-3.3%) |
+  | `--output-time-format iso`, `--format parquet` | unchanged | unchanged |
+
+  This was most of the Python CLI's lag behind the Rust library in the
+  performance suite, where the in-process CLI ran about 6% behind it.
+
 - **`--no-clobber` could destroy another process's file** (`L2-WRT-023`,
   `L3-RS-017`). Where a hard link failed -- FAT, exFAT, some network shares --
   the commit fell back to claiming the name with an empty file and then
