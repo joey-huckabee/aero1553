@@ -274,8 +274,10 @@ decode speed; it added `decode -` (measured at the same cost as a file),
 steadier gates and a per-thread profiler. 5.6.1 fixed a Python config-loading
 bug on long Windows paths and changed no decode code. 5.7.0 cut the decoding
 thread's instructions per record by 11% (decode 0.911 of 5.6.1's time on arm64,
-within noise on the x86 CI runners). Beyond that, in the
-order they are expected to pay:
+within noise on the x86 CI runners). 5.13.0's typed `TIME_STAMP` added two
+stages to every CLI decode that only Parquet and a calendar CSV read (+4.6%
+instructions on the calling thread); the CLI now leaves them out of every
+other decode. Beyond that, in the order they are expected to pay:
 
 - **Profile the calling thread again.** Measure before choosing the next
   target; `perf/profile.py` (5.6.0) reports user and system CPU per thread

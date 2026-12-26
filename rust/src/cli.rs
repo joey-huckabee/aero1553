@@ -2028,6 +2028,16 @@ fn execute_decode_or_merge(
     // typed TIME_STAMP's kind and anchor come from the record that started it and a
     // Standard counter's wraps are counted over every record; `pass` carries the wraps to
     // the records the filters keep, ahead of the reorder stage.
+    //
+    // Only Parquet and a calendar CSV (`iso` / `dom`) read it. Any other CSV is
+    // decoded without the two stages: from 5.13.0 they cost the calling thread -- the
+    // one a decode waits on -- 50 million instructions on the 460,575-record golden
+    // recording (1,370 M against 1,321 M, `perf stat`; a two-file merge 2,584 M against
+    // 2,499 M), most of it in carrying each record through two more stages. A check
+    // inside the stages that skipped the work saved only 6 M. Measure before putting
+    // them back on that path. The timed chains are kept as they were: moving them
+    // into a shared function cost an `iso` decode 1.6-2.3% more instructions.
+    let timed = cfg.output_format == "parquet" || write_opts.time_render.format.needs_calendar();
     let start = crate::timebase::RecordingTime::default();
     let note_start = |m: &crate::error::MieResult<crate::models::MieMessage>| {
         if let Ok(m) = m {
@@ -2039,9 +2049,19 @@ fn execute_decode_or_merge(
             start.pass(m);
         }
     };
-    if !merge_requested {
+    if !merge_requested && !timed {
         // L2-WRT-021: canonical row order is the LAST stage before the writer, so
         // the guarantee holds over exactly the rows that reach the CSV.
+        let messages = readers[0]
+            .iter()
+            .filter_messages(cfg.filters.clone())
+            .order_rows(cfg.max_sort_group);
+        return Ok(write_messages(
+            messages, output, cfg, write_opts, threads, None,
+        ));
+    }
+    if !merge_requested {
+        // L2-WRT-021, as above.
         let messages = readers[0]
             .iter()
             .inspect(note_start)
@@ -2079,18 +2099,31 @@ fn execute_decode_or_merge(
             // L2-WRT-021: order_rows sits after the merge and the filters. The
             // merge's terminal error flushes the reorder stage's buffered run
             // before it propagates, so no row is held behind it.
-            let result = write_messages(
-                merged
-                    .inspect(note_start)
-                    .filter_messages(cfg.filters.clone())
-                    .inspect(pass)
-                    .order_rows(cfg.max_sort_group),
-                output,
-                cfg,
-                write_opts,
-                threads,
-                Some(&start),
-            );
+            let result = if timed {
+                write_messages(
+                    merged
+                        .inspect(note_start)
+                        .filter_messages(cfg.filters.clone())
+                        .inspect(pass)
+                        .order_rows(cfg.max_sort_group),
+                    output,
+                    cfg,
+                    write_opts,
+                    threads,
+                    Some(&start),
+                )
+            } else {
+                write_messages(
+                    merged
+                        .filter_messages(cfg.filters.clone())
+                        .order_rows(cfg.max_sort_group),
+                    output,
+                    cfg,
+                    write_opts,
+                    threads,
+                    None,
+                )
+            };
             let n = collapsed.load(std::sync::atomic::Ordering::Relaxed);
             if n > 0 {
                 log_info!("merge: collapsed {n} duplicate message(s) across recorders");
