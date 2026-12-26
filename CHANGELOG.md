@@ -47,6 +47,19 @@ shared behavior) holds at any compatible version pair. See
 
 ### Changed
 
+- **A performance gate over its limit is confirmed before it fails**
+  (`perf/run.py`, `--confirm-rounds`, default 21). It is timed for 21 more
+  interleaved pairs and judged on the median of all 28, after every gate's
+  first rounds so a runner's slow phase has passed; the report shows the
+  first seven's median beside the verdict. The Python CLI gate failed four
+  times on one change with no change to what it times: over 42 CI runs its
+  ratio followed the runner's CPU type (0.966 on an EPYC 9V74, 1.115 on an
+  EPYC 7763, against a 1.15 limit). No limit, case or pin changed, and a
+  passing run costs what it did. `--selftest-overshoot` and the new
+  `perf-selftest.yml` workflow prove the confirmation cannot hide a
+  regression: every gate's numerator slowed to 10% beyond its limit must
+  still fail (`perf/README.md`, "Gate calibration, 2026-12-25").
+
 - **tablekit 0.12.1 vendored** (`L3-RS-002`), from 0.12.0: tablekit 0.7.1, tablekit-csv
   0.8.1, tablekit-parquet 0.12.1. Its fixes are to tablekit's own atomic file writer and
   `CsvWriter` error handling, neither of which aero1553 calls, so no output changes: 72
