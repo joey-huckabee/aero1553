@@ -70,7 +70,8 @@ aero1553/
 │   └── diagrams/           hand-written SVG diagrams (the source of truth)
 ├── config/default.toml     fully-commented reference TOML schema
 └── .github/workflows/      ci.yml, differential.yml, fuzz.yml,
-                            semver.yml, perf.yml, perf-baseline.yml,
+                            semver.yml, perf.yml, perf-selftest.yml,
+                            perf-baseline.yml,
                             codeql.yml, sonarcloud.yml
 ```
 
@@ -560,7 +561,12 @@ every case's output checked against the golden pins. It fails on a wrong
 answer or on a **gate** -- a ratio between two cases of the same run, such as
 the Python library decode against the Rust library's, which runner noise
 cannot trip the way an absolute time limit would. Each gate is the median of
-interleaved paired rounds of its two cases (`--gate-rounds`). The full table (raw runs,
+interleaved paired rounds of its two cases (`--gate-rounds`); a gate over its
+limit is timed for `--confirm-rounds` more and judged on all of them.
+**Performance gate self-test** (`.github/workflows/perf-selftest.yml`, pull
+requests that change `perf/`, and `workflow_dispatch`; Linux and Windows)
+slows each gate's numerator to 10% beyond its limit and passes only if every
+gate still fails. The full table (raw runs,
 phases, import times, totals, records/s, peak memory) goes to the job summary
 and the JSON report to an artifact. Run it locally with
 `uv --directory python run python ../perf/run.py`; `perf/README.md` explains

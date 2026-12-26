@@ -97,6 +97,31 @@ median of paired ratios at 0.947-1.075 across runners, on 256 MiB inputs. The re
 median, the range of the rounds, and the old best/best ratio for comparison,
 and the runner's CPU count -- the default thread count depends on it.
 
+**A gate over its limit is confirmed, not failed outright.** It is timed for
+`--confirm-rounds` more pairs (default 21) and judged on the median of all 28.
+Seven rounds put the median within a few hundredths of where the runner holds
+it, and on some runner types that is where the limit is: a true ratio of 1.12
+against 1.15 lands over it by luck now and then, while a real regression stays
+over however many rounds are taken. The confirmations run after every gate's
+first rounds rather than straight after the failing ones. A Windows runner was
+seen to slow down for a minute or more, failing the merge gate at 1.357 and
+then at 1.181 over 28 rounds when they ran back to back, and reading about 1.02
+straight after. Only a failure is confirmed, so a passing run costs what it
+did. The report gives the first seven's median beside the
+verdict whenever confirmation ran.
+
+**The self-test proves confirmation cannot hide a regression.**
+`--selftest-overshoot 0.10` runs each gate as usual, then makes its numerator
+slow enough that the ratio sits 10% beyond the limit (for a `min` gate, below
+it) and judges it again the same way. The run passes only if every gate
+catches it. The slowdown is aimed from where *this* runner put the ratio over
+every round taken of that gate. A fixed slowdown would cross the limit on one
+CPU type and not on another, and an aim taken from one slow phase falls short
+(that was the merge gate above). It scales each round's ratio rather than
+sleeping, which gives the gate the same numbers as a numerator that much
+slower. `perf-selftest.yml` runs it on
+Linux and Windows whenever `perf/` changes, and by hand.
+
 Everything else is reported, not gated. To compare two builds directly,
 run the suite on each on the same machine and compare the JSON reports.
 
@@ -187,6 +212,27 @@ Widening it would blunt it.
 Reports now name the CPU model (`perf/machine.py`). Linux reports used to say
 only `x86_64`, so the failing runner's machine type cannot be known. If one
 type keeps failing a gate, its reports will now show it.
+
+## Gate calibration, 2026-12-25
+
+The Python CLI gate failed four times on #251 (1.16-1.25 against 1.15) with
+no change to the code it times: an interleaved A/B of `main` against v5.14.0
+on one machine read 1.061/1.072 against 1.057/1.065. Over 42 CI runs its
+median followed the Linux runner's CPU type:
+
+| Linux CPU | Python CLI / Rust decode |
+|---|---|
+| AMD EPYC 9V74 | 0.966 typical (0.928-1.002) |
+| AMD EPYC 9V45 | 1.038 |
+| Intel Xeon 6975P | 1.070 |
+| AMD EPYC 7763 | 1.115 typical (1.023-1.161) |
+
+On the EPYC 7763 the limit leaves 3% of headroom, inside seven rounds' noise.
+Two fixes were rejected on the data. Best/best is noisier (0.51-1.34), and
+dividing by the Rust CLI instead shows the same spread across CPU types.
+Widening the limit would blunt the gate everywhere else. The confirmation
+round above fixes it instead, with no limit changed. A rerun of a failed job
+replaces its log, so the count of failures is a floor.
 
 ## Where a decode spends its CPU
 

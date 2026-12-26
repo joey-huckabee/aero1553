@@ -17,8 +17,15 @@ absolute time limit would fail at random; a ratio between two cases measured
 side by side on the same machine does not. Each gate's two cases are timed
 again in interleaved pairs -- one run of each per round, in shuffled order --
 and the gate is the median of the per-round ratios, so a runner that slows
-down while one case's runs are in progress cannot decide it. Everything else
-is reported, not gated. See ``perf/README.md``.
+down while one case's runs are in progress cannot decide it. A gate over its
+limit is timed again for ``--confirm-rounds`` more pairs and judged on the
+median of every round, so one unlucky set of seven cannot fail the build.
+Everything else is reported, not gated. See ``perf/README.md``.
+
+``--selftest-overshoot F`` proves the confirmation cannot hide a regression:
+after each gate, its numerator is made slow enough to sit a fraction ``F``
+beyond the limit, the gate is judged again the same way, and the run passes
+only if every gate catches it.
 """
 
 from __future__ import annotations
@@ -166,6 +173,62 @@ def paired_ratio(
     return ratios
 
 
+def within(gate: dict[str, Any], ratio: float) -> bool:
+    """Whether ``ratio`` meets the gate's ``max`` and ``min``, where it has them."""
+    return ("max" not in gate or ratio <= gate["max"]) and (
+        "min" not in gate or ratio >= gate["min"]
+    )
+
+
+def settle(trials: list[dict[str, Any]], confirm: int) -> None:
+    """Judge each trial, confirming every one over its limit first.
+
+    A trial is a gate's first rounds (``raw``, per-round ratios) and a
+    ``factor`` its ratios are scaled by: 1, or the self-test's slowdown --
+    scaling a round's ratio is what slowing its numerator's run by that factor
+    gives the gate. A trial over its limit gets ``confirm`` more rounds and is
+    judged on the median of them all: seven rounds land over a limit by luck
+    now and then, a real regression stays over however many are taken. The
+    confirmations run after every trial's first rounds, so a runner that slowed
+    down for one gate has had minutes to recover. Only a failure is confirmed,
+    so a passing run costs what it did."""
+    for t in trials:
+        t["first_ratio"] = statistics.median(r * t["factor"] for r in t["raw"])
+        t["first_rounds"] = len(t["raw"])
+        t["confirmed"] = not within(t["gate"], t["first_ratio"]) and confirm > 0
+    for t in trials:
+        if t["confirmed"]:
+            t["raw"] += paired_ratio(t["numerator"], t["denominator"], confirm, t["seed"] + 1000)
+    for t in trials:
+        t["rounds"] = [r * t["factor"] for r in t["raw"]]
+        t["ratio"] = statistics.median(t["rounds"])
+        t["ok"] = within(t["gate"], t["ratio"])
+
+
+def trial(
+    gate: dict[str, Any],
+    numerator: Callable[[], float],
+    denominator: Callable[[], float],
+    rounds: int,
+    seed: int,
+) -> dict[str, Any]:
+    """A gate's first ``rounds`` interleaved pairs, unscaled, for ``settle``."""
+    return {
+        "gate": gate,
+        "numerator": numerator,
+        "denominator": denominator,
+        "seed": seed,
+        "factor": 1.0,
+        "raw": paired_ratio(numerator, denominator, rounds, seed),
+    }
+
+
+def verdict(t: dict[str, Any]) -> dict[str, Any]:
+    """A settled trial's report fields."""
+    keys = ("ratio", "rounds", "first_ratio", "first_rounds", "confirmed", "ok")
+    return {k: t[k] for k in keys}
+
+
 def time_import(lib: str, repeat: int) -> list[float]:
     """Seconds to import ``lib`` in a fresh interpreter, ``repeat`` times."""
     code = f"import time; t = time.perf_counter(); import {lib}; print(time.perf_counter() - t)"
@@ -200,6 +263,20 @@ def main() -> int:
         default=7,
         help="Interleaved rounds per gate; the gate is the median of the per-round "
         "ratios (default 7).",
+    )
+    parser.add_argument(
+        "--confirm-rounds",
+        type=int,
+        default=21,
+        help="More rounds for a gate over its limit, judged on the median of every "
+        "round (default 21; 0 judges on the first rounds alone).",
+    )
+    parser.add_argument(
+        "--selftest-overshoot",
+        type=float,
+        metavar="F",
+        help="Self-test the gates: after each, slow its numerator to sit F (e.g. 0.10) "
+        "beyond the limit and judge it again; pass only if every gate catches it.",
     )
     args = parser.parse_args()
 
@@ -369,19 +446,34 @@ def main() -> int:
 
     # Gates.
     gates = json.loads((PERF / "gates.json").read_text(encoding="utf-8"))["gates"]
-    gate_results = []
-    for index, gate in enumerate(gates):
-        best_ratio = results[gate["numerator"]]["best"] / results[gate["denominator"]]["best"]
-        rounds = paired_ratio(
-            once[gate["numerator"]], once[gate["denominator"]], args.gate_rounds, seed=index
-        )
-        ratio = statistics.median(rounds)
-        ok = ("max" not in gate or ratio <= gate["max"]) and (
-            "min" not in gate or ratio >= gate["min"]
-        )
-        gate_results.append(
-            {**gate, "ratio": ratio, "rounds": rounds, "best_ratio": best_ratio, "ok": ok}
-        )
+    once_of = [(once[g["numerator"]], once[g["denominator"]]) for g in gates]
+    trials = [trial(g, *once_of[i], args.gate_rounds, seed=i) for i, g in enumerate(gates)]
+    settle(trials, args.confirm_rounds)
+    gate_results = [
+        {
+            **g,
+            **verdict(t),
+            "best_ratio": results[g["numerator"]]["best"] / results[g["denominator"]]["best"],
+        }
+        for g, t in zip(gates, trials, strict=True)
+    ]
+    if args.selftest_overshoot is not None:
+        # Each gate's numerator slowed so the ratio sits the overshoot beyond
+        # the limit. The slowdown is aimed from where this runner put the
+        # ratio, over every round taken of the gate: a fixed one would cross
+        # the limit on one CPU type and not another, and one set of seven can
+        # be a slow phase of the runner that leaves the aim short.
+        over = 1 + args.selftest_overshoot
+        injected = []
+        for i, (g, t) in enumerate(zip(gates, trials, strict=True)):
+            new = trial(g, *once_of[i], args.gate_rounds, seed=i + 2000)
+            target = g["max"] * over if "max" in g else g["min"] / over
+            new["factor"] = target / statistics.median(t["raw"] + new["raw"])
+            new["target"] = target
+            injected.append(new)
+        settle(injected, args.confirm_rounds)
+        for result, t in zip(gate_results, injected, strict=True):
+            result["selftest"] = {"target": t["target"], "factor": t["factor"], **verdict(t)}
 
     shutil.rmtree(scratch, ignore_errors=True)
 
@@ -396,6 +488,8 @@ def main() -> int:
             "recording": {"a": pinned_a, "b": pins["recordings"][b_name]},
             "repeat": args.repeat,
             "gate_rounds": args.gate_rounds,
+            "confirm_rounds": args.confirm_rounds,
+            "selftest_overshoot": args.selftest_overshoot,
         },
         "cases": results,
         "gates": gate_results,
@@ -415,6 +509,10 @@ def main() -> int:
 
     if problems:
         return 1
+    if args.selftest_overshoot is not None:
+        # The self-test passes when every injected regression was caught; the
+        # unmodified gates are the ordinary run's to judge.
+        return 0 if all(not g["selftest"]["ok"] for g in gate_results) else 1
     enforce = not args.no_gates and not args.small
     if enforce and not all(g["ok"] for g in gate_results):
         return 1
@@ -458,23 +556,45 @@ def render(report: dict[str, Any]) -> str:
         )
     lines += [
         "",
-        f"### Gates (median of {env['gate_rounds']} interleaved paired rounds)",
+        f"### Gates (median of {env['gate_rounds']} interleaved paired rounds; "
+        f"{env['confirm_rounds']} more when over the limit)",
         "",
-        "| Gate | Ratio | Rounds | Best / best | Limit | Result |",
-        "|---|---:|---:|---:|---|---|",
+        "| Gate | Ratio | Rounds | First | Best / best | Limit | Result |",
+        "|---|---:|---:|---:|---:|---|---|",
     ]
     for g in report["gates"]:
-        limit = " and ".join(f"{k} {g[k]}" for k in ("min", "max") if k in g)
-        lines.append(
-            f"| {g['name']} (`{g['numerator']}` / `{g['denominator']}`) | "
-            f"{g['ratio']:.3f} | {min(g['rounds']):.3f}-{max(g['rounds']):.3f} | "
-            f"{g['best_ratio']:.3f} | {limit} | {'pass' if g['ok'] else '**FAIL**'} |"
-        )
+        lines.append(f"| {g['name']} (`{g['numerator']}` / `{g['denominator']}`) | {cells(g)} |")
+    if env["selftest_overshoot"] is not None:
+        lines += [
+            "",
+            f"### Self-test: each numerator slowed to {env['selftest_overshoot']:.0%} "
+            "beyond its limit (caught = FAIL)",
+            "",
+            "| Gate | Factor | Ratio | Rounds | First | Target | Limit | Result |",
+            "|---|---:|---:|---:|---:|---:|---|---|",
+        ]
+        for g in report["gates"]:
+            t = {**g, **g["selftest"]}
+            lines.append(f"| {g['name']} | {t['factor']:.3f} | {cells(t, target=True)} |")
     if report["problems"]:
         lines += ["", "### Wrong answers", ""] + [f"- {p}" for p in report["problems"]]
     else:
         lines += ["", "Every case's output matched the golden pins."]
     return "\n".join(lines) + "\n"
+
+
+def cells(g: dict[str, Any], *, target: bool = False) -> str:
+    """A gate's ratio, round range, first-rounds median and verdict, as table cells."""
+    limit = " and ".join(f"{k} {g[k]}" for k in ("min", "max") if k in g)
+    first = f"{g['first_ratio']:.3f} ({g['first_rounds']})" if g["confirmed"] else ""
+    verdict = "pass" if g["ok"] else "**FAIL**"
+    if g["confirmed"]:
+        verdict += f" after {len(g['rounds'])} rounds"
+    extra = f"{g['target']:.3f} | " if target else f"{g['best_ratio']:.3f} | "
+    return (
+        f"{g['ratio']:.3f} | {min(g['rounds']):.3f}-{max(g['rounds']):.3f} | {first} | "
+        f"{extra}{limit} | {verdict}"
+    )
 
 
 if __name__ == "__main__":
