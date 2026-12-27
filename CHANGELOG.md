@@ -19,6 +19,13 @@ shared behavior) holds at any compatible version pair. See
 
 ## [Unreleased]
 
+## [5.15.0] — 2026-12-27
+
+Faster Parquet. A Parquet decode now encodes each row group's columns on several threads
+(`--parquet-column-workers`, default the CPU count up to 8): about a third faster on the
+golden recording, every codec alike, with every file byte for byte that of 5.14.1. CSV
+output is unchanged.
+
 ### Added
 
 - **`--parquet-column-workers N`: Parquet's columns encoded in parallel**
@@ -41,7 +48,11 @@ shared behavior) holds at any compatible version pair. See
   - **Python:** `DecoderConfig.parquet_column_workers` (`None` is the default).
   - **Performance suite:** a `rust.decode_parquet` case, and a
     `decode-parquet` case in the baseline against the previous release, so a
-    Parquet slowdown is now measured; nothing timed Parquet before.
+    Parquet slowdown is now measured; nothing timed Parquet before. The
+    baseline compares the two releases' Parquet files with the footer's
+    `aero1553.version` value blanked, the one thing two releases must write
+    differently. Against 5.14.1 the case is byte for byte identical and runs
+    in 0.69 of the time.
 
 ### Documentation
 
@@ -7220,7 +7231,8 @@ Both implementations ship from the same commit at v1.0.0.
 - The CHANGELOG starts here. Earlier history exists in `git log` but is
   not retroactively documented as separate entries.
 
-[Unreleased]: https://github.com/joey-huckabee/aero1553/compare/v5.14.1...HEAD
+[Unreleased]: https://github.com/joey-huckabee/aero1553/compare/v5.15.0...HEAD
+[5.15.0]: https://github.com/joey-huckabee/aero1553/compare/v5.14.1...v5.15.0
 [5.14.1]: https://github.com/joey-huckabee/aero1553/compare/v5.14.0...v5.14.1
 [5.14.0]: https://github.com/joey-huckabee/aero1553/compare/v5.13.0...v5.14.0
 [5.13.0]: https://github.com/joey-huckabee/aero1553/compare/v5.12.0...v5.13.0
