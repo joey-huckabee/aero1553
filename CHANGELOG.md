@@ -19,6 +19,37 @@ shared behavior) holds at any compatible version pair. See
 
 ## [Unreleased]
 
+## [5.14.1] — 2026-12-27
+
+Fixes. `--no-clobber` can no longer destroy another process's file: Windows commits with
+a rename that refuses an existing name, and a filesystem without hard links is refused up
+front. A Standard recording that begins with short records is now detected as Standard
+instead of decoding to nothing. A plain CSV decode from the CLI is 3.6% cheaper on the
+thread it waits on, undoing a 5.13.0 slowdown. tablekit 0.12.1 is vendored, and the
+performance gates confirm a failure before failing the build. CSV and Parquet output is
+unchanged byte for byte, except for those short-record Standard files.
+
+### Changed
+
+- **A performance gate over its limit is confirmed before it fails**
+  (`perf/run.py`, `--confirm-rounds`, default 21). It is timed for 21 more
+  interleaved pairs and judged on the median of all 28, after every gate's
+  first rounds so a runner's slow phase has passed; the report shows the
+  first seven's median beside the verdict. The Python CLI gate failed four
+  times on one change with no change to what it times: over 42 CI runs its
+  ratio followed the runner's CPU type (0.966 on an EPYC 9V74, 1.115 on an
+  EPYC 7763, against a 1.15 limit). No limit, case or pin changed, and a
+  passing run costs what it did. `--selftest-overshoot` and the new
+  `perf-selftest.yml` workflow prove the confirmation cannot hide a
+  regression: every gate's numerator slowed to 10% beyond its limit must
+  still fail (`perf/README.md`, "Gate calibration, 2026-12-25").
+
+- **tablekit 0.12.1 vendored** (`L3-RS-002`), from 0.12.0: tablekit 0.7.1, tablekit-csv
+  0.8.1, tablekit-parquet 0.12.1. Its fixes are to tablekit's own atomic file writer and
+  `CsvWriter` error handling, neither of which aero1553 calls, so no output changes: 72
+  decodes (four golden recordings, six flag sets, CSV and both Parquet profiles) and every
+  `sql` statement are byte for byte those of 5.14.0.
+
 ### Fixed
 
 - **A CLI decode to CSV got slower in 5.13.0** (`L2-WRT-030`). Every CLI decode
@@ -65,27 +96,6 @@ shared behavior) holds at any compatible version pair. See
   as strong evidence for Standard, weighted like one perfect IRIG record, so
   one corrupt word count cannot turn a good IRIG file Standard. Detection is
   unchanged for every existing conformance input and golden recording.
-
-### Changed
-
-- **A performance gate over its limit is confirmed before it fails**
-  (`perf/run.py`, `--confirm-rounds`, default 21). It is timed for 21 more
-  interleaved pairs and judged on the median of all 28, after every gate's
-  first rounds so a runner's slow phase has passed; the report shows the
-  first seven's median beside the verdict. The Python CLI gate failed four
-  times on one change with no change to what it times: over 42 CI runs its
-  ratio followed the runner's CPU type (0.966 on an EPYC 9V74, 1.115 on an
-  EPYC 7763, against a 1.15 limit). No limit, case or pin changed, and a
-  passing run costs what it did. `--selftest-overshoot` and the new
-  `perf-selftest.yml` workflow prove the confirmation cannot hide a
-  regression: every gate's numerator slowed to 10% beyond its limit must
-  still fail (`perf/README.md`, "Gate calibration, 2026-12-25").
-
-- **tablekit 0.12.1 vendored** (`L3-RS-002`), from 0.12.0: tablekit 0.7.1, tablekit-csv
-  0.8.1, tablekit-parquet 0.12.1. Its fixes are to tablekit's own atomic file writer and
-  `CsvWriter` error handling, neither of which aero1553 calls, so no output changes: 72
-  decodes (four golden recordings, six flag sets, CSV and both Parquet profiles) and every
-  `sql` statement are byte for byte those of 5.14.0.
 
 ## [5.14.0] — 2026-12-20
 
@@ -7177,7 +7187,8 @@ Both implementations ship from the same commit at v1.0.0.
 - The CHANGELOG starts here. Earlier history exists in `git log` but is
   not retroactively documented as separate entries.
 
-[Unreleased]: https://github.com/joey-huckabee/aero1553/compare/v5.14.0...HEAD
+[Unreleased]: https://github.com/joey-huckabee/aero1553/compare/v5.14.1...HEAD
+[5.14.1]: https://github.com/joey-huckabee/aero1553/compare/v5.14.0...v5.14.1
 [5.14.0]: https://github.com/joey-huckabee/aero1553/compare/v5.13.0...v5.14.0
 [5.13.0]: https://github.com/joey-huckabee/aero1553/compare/v5.12.0...v5.13.0
 [5.12.0]: https://github.com/joey-huckabee/aero1553/compare/v5.11.1...v5.12.0
