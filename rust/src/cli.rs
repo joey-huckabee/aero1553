@@ -139,6 +139,12 @@ DECODE OPTIONS:
   --parquet-profile impala|iceberg      The table the Parquet file is typed
                                         for (default impala); see the sql
                                         subcommand. L2-WRT-031.
+  --parquet-column-workers N            Threads encoding a row group's
+                                        columns, per Parquet file (range
+                                        1..=16; default: the CPU cores, at
+                                        most 8). Unused with --threads 0. The
+                                        file is identical at any count.
+                                        L2-WRT-029.
   --no-mux                              Leave the MUX column empty
                                         (vendor-exact). Default: MUX is
                                         derived from the file name (L2-WRT-020)
@@ -277,6 +283,8 @@ struct DecodeArgs {
     parquet_compression: Option<crate::writer::ParquetCompression>,
     /// `--parquet-row-group-rows <N>` (L2-WRT-029): at least 1, no upper limit.
     parquet_row_group_rows: Option<usize>,
+    /// `--parquet-column-workers <N>` (L2-WRT-029): range-checked at parse time.
+    parquet_column_workers: Option<usize>,
     /// `--parquet-profile <NAME>` (L2-WRT-031).
     parquet_profile: Option<crate::writer::ParquetProfile>,
     /// `--no-mux`: disable MUX-from-filename population (vendor-exact output).
@@ -1232,6 +1240,11 @@ fn parse_decode(iter: &mut ArgIter<'_>) -> Result<DecodeArgs, ParseError> {
                     &a.value("--parquet-row-group-rows", iter)?,
                 )?);
             }
+            "--parquet-column-workers" => {
+                args.parquet_column_workers = Some(parse_parquet_column_workers(
+                    &a.value("--parquet-column-workers", iter)?,
+                )?);
+            }
             "--parquet-profile" => {
                 args.parquet_profile = Some(parse_parquet_profile(
                     "--parquet-profile",
@@ -1708,6 +1721,18 @@ fn parse_threads(s: &str) -> Result<usize, String> {
     )
 }
 
+/// `--parquet-column-workers` (L2-WRT-029): threads encoding a row group's columns, per
+/// Parquet file. Range-checked here, like `--threads`, so a bad value is a usage error
+/// (exit 4) rather than a silent clamp.
+fn parse_parquet_column_workers(s: &str) -> Result<usize, String> {
+    ranged_usize(
+        s,
+        "--parquet-column-workers",
+        crate::writer::PARQUET_COLUMN_WORKERS_MIN,
+        crate::writer::PARQUET_COLUMN_WORKERS_MAX,
+    )
+}
+
 /// `--max-collapse-survivors` (L2-MRG-008): cap on the de-duplication survivor
 /// set. Range-checked here so a bad value is a usage error (exit 4) rather than
 /// a silent clamp, mirroring `--max-sort-group`.
@@ -1915,6 +1940,7 @@ fn build_config_overrides(
         output_format: args.output_format.clone(),
         parquet_compression: args.parquet_compression,
         parquet_row_group_rows: args.parquet_row_group_rows,
+        parquet_column_workers: args.parquet_column_workers,
         parquet_profile: args.parquet_profile,
         output_time_format: args.output_time_format,
         year: args.year,
@@ -2432,6 +2458,9 @@ where
             compression: cfg.parquet_compression,
             row_group_rows: cfg.parquet_row_group_rows,
             profile: cfg.parquet_profile,
+            column_workers: cfg
+                .parquet_column_workers
+                .unwrap_or_else(crate::writer::default_parquet_column_workers),
             time: crate::timebase::TimeSettings {
                 year: cfg.year,
                 utc_offset_minutes: cfg.utc_offset_minutes,
@@ -2964,6 +2993,24 @@ mod tests {
             parse_parquet_row_group_rows("0")
                 .unwrap_err()
                 .contains("at least 1")
+        );
+    }
+
+    /// `--parquet-column-workers` takes `[1, 16]`; anything else is a usage error naming
+    /// the flag and its range.
+    /// Requirements: L2-WRT-029, L1-EXIT-007
+    #[test]
+    fn parquet_column_workers_flag_is_range_checked() {
+        assert_eq!(parse_parquet_column_workers("1").unwrap(), 1);
+        assert_eq!(parse_parquet_column_workers("16").unwrap(), 16);
+        for bad in ["0", "17", "-1", "1.5", "lots", ""] {
+            let err = parse_parquet_column_workers(bad).unwrap_err();
+            assert!(err.contains("--parquet-column-workers"), "got: {err}");
+        }
+        assert!(
+            parse_parquet_column_workers("17")
+                .unwrap_err()
+                .contains("[1, 16]")
         );
     }
 

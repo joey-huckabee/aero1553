@@ -107,6 +107,28 @@ fn run(args: &Args) -> MieResult<Tally> {
                 rt_sum: 0,
             })
         }
+        // Parquet as the library writes it (L2-WRT-029): one encoding thread beside the
+        // decode, and the default column workers.
+        #[cfg(feature = "parquet")]
+        "decode_parquet" => {
+            let reader = MieFileReader::new(first)?;
+            let Some(output) = output else {
+                return Err(aero1553::MieError::WriterError {
+                    destination: "decode_parquet".into(),
+                    source: std::io::Error::other("needs --output: Parquet is never a stream"),
+                });
+            };
+            let out = aero1553::writer::write_parquet(
+                reader.iter().order_rows(DEFAULT_MAX_SORT_GROUP),
+                output,
+                WriteOptions::default(),
+                aero1553::writer::ParquetSettings::default(),
+            )?;
+            Ok(Tally {
+                rows: out.normal_count + out.error_count,
+                rt_sum: 0,
+            })
+        }
         "merge_csv" => {
             let readers = args
                 .inputs

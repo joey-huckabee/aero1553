@@ -852,8 +852,8 @@ df[(df.RT == 15) & ((df.WD01 & 0x0400) != 0)]   # words are numbers: mask bits d
 ```
 
 It is much smaller than the CSV -- the 460,000-record golden recording is 71 MB as CSV and
-6.8 MB as Parquet, zstd-compressed -- and is read without parsing. Writing it takes longer
-than writing the CSV: about 2.5x the CSV decode's time on that recording.
+6.1 MB as Parquet, zstd-compressed -- and is read without parsing. Writing it takes longer
+than writing the CSV: under twice the CSV decode's time on that recording.
 
 Things to know:
 
@@ -863,17 +863,17 @@ Things to know:
 - **Compression** is Zstandard (`zstd`) unless you choose otherwise with
   `--parquet-compression` (`output.parquet_compression`): `zstd`, `snappy`, `gzip` or `none`. Every choice holds the
   same rows; only the size and the time to write it change. Measured on the 460,575-record
-  golden recording (4-CPU x86, default threads):
+  golden recording (4-CPU x86, default threads and column workers, medians of 9):
 
   | `--parquet-compression` | File | Write time |
   |---|---|---|
-  | `zstd` (default) | 6.8 MB | 0.43 s |
-  | `snappy` | 8.2 MB | 0.42 s |
-  | `gzip` | 6.5 MB | 0.79 s |
-  | `none` | 15.7 MB | 0.42 s |
-  | (the CSV, for scale) | 71.1 MB | 0.20 s |
+  | `zstd` (default) | 6.1 MB | 0.21 s |
+  | `snappy` | 7.7 MB | 0.21 s |
+  | `gzip` | 6.2 MB | 0.41 s |
+  | `none` | 9.3 MB | 0.20 s |
+  | (the CSV, for scale) | 71.1 MB | 0.11 s |
 
-  `zstd` is the default: about a sixth smaller than Snappy and no slower to write, and read
+  `zstd` is the default: about a fifth smaller than Snappy and no slower to write, and read
   by current Impala, Hive, Spark, pandas, PyArrow and DuckDB. **Choose `snappy` for an old
   reader** -- Impala before zstd support (CDH 5 and early CDH 6), or any tool that refuses
   the file with an unsupported-codec error: every Parquet reader reads Snappy.
@@ -881,21 +881,25 @@ Things to know:
   otherwise with `--parquet-row-group-rows N` (`output.parquet_row_group_rows`). A row group
   is the most the decoder holds in memory at once, so memory grows with `N` and not with the
   recording: about 280 bytes a record, twice that while one group is encoded and the next
-  gathered. Measured peaks on the same recording:
+  gathered, plus the column workers' encoded columns. Measured peaks on the same recording
+  (4 CPUs, so 4 column workers by default):
 
   | `--parquet-row-group-rows` | Peak memory, `--threads 0` | Peak memory, default threads | File |
   |---|---|---|---|
-  | 65,536 (default) | 29 MiB | 57 MiB | 8.2 MB |
-  | 262,144 | 81 MiB | 123 MiB | 7.6 MB |
-  | 1,048,576 (the whole recording in one group) | 134 MiB | 134 MiB | 7.4 MB |
+  | 65,536 (default) | 24 MiB | 57 MiB | 6.1 MB |
+  | 262,144 | 68 MiB | 129 MiB | 5.6 MB |
+  | 1,048,576 (the whole recording in one group) | 116 MiB | 145 MiB | 5.2 MB |
 
   Larger groups make a slightly smaller file and suit tools that read whole groups; smaller
   ones use less memory. **There is no upper limit**: any whole number from 1 up is accepted,
   and a value too large for the machine's memory fails the way any out-of-memory process
   does, part-way through. Size it to the machine.
 - **Threads.** With `--threads` above 0 (the default), each file's row groups are encoded on
-  a thread of their own while the next is decoded; `--threads 0` does it all on one. The
-  file is byte-identical either way.
+  a thread of their own while the next is decoded, and each row group's columns are shared
+  among `--parquet-column-workers` threads (`output.parquet_column_workers`, 1 to 16;
+  default the CPU count, at most 8). On the golden recording (4 CPUs) a Parquet decode took
+  0.315 s with 1 column worker, 0.226 s with 4 and 0.209 s with 8. `--threads 0` does it
+  all on one thread. The file is byte-identical either way.
 - **Older Impala.** Repeated values are dictionary-encoded, which very old readers (CDH 5's
   Impala) may refuse; current Impala and Hive read it. The file is Parquet format 1.0.
 - **The vendor diff stays a CSV job.** Parquet is for analysis; compare against DDC's own

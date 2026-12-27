@@ -29,6 +29,7 @@ pinned hash by `tests/golden/golden.py`.
 | `rust.iterate` | the Rust library: read every record |
 | `rust.filter_order` | ... through a filter and the canonical-order stage |
 | `rust.decode_csv` | ... to CSV, in canonical order (what `aero1553 decode` does) |
+| `rust.decode_parquet` | ... to Parquet, with the library's default threads and column workers. Reported, not gated; its rows are checked here and its cells against the CSV by `python/tests/test_parquet.py` |
 | `rust.merge_csv` | two recordings merged with duplicate collapsing, to CSV |
 | `rust.cli_process` / `py.cli_process` | `aero1553 decode` as a whole process: the Rust binary, and `python -m aero1553` (start-up and imports included) |
 | `rust.cli_no_mux` | the Rust binary with `--no-mux`: what the `MUX` column costs, and the reference for the stdin cases |
@@ -138,8 +139,9 @@ python perf/baseline.py --base OLD/aero1553 --cand NEW/aero1553 \
 ```
 
 It tiles the golden recording into three 256 MiB cases with
-`rust/examples/synth_large.rs` -- one recording; the same with junk every 5000
-records, decoded with `--separate-errors`; eight recordings merged -- and
+`rust/examples/synth_large.rs` -- one recording, decoded to CSV and to Parquet
+(`decode-parquet`); the same with junk every 5000 records, decoded with
+`--separate-errors`; eight recordings merged -- and
 requires both binaries to give the same exit code, stdout, stderr and output
 files before it times anything. Then it runs the two in shuffled order, round
 by round, and gates each case on the median of the per-round ratios

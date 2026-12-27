@@ -40,6 +40,7 @@ utc_offset         = "+00:00"    # Z | +HH:MM | -HH:MM (iso zone; Parquet clock 
 parquet_compression    = "zstd"   # zstd | snappy | gzip | none (Parquet only)
 parquet_row_group_rows = 65536    # records per Parquet row group, >= 1, no upper limit
 parquet_profile        = "impala" # impala | iceberg: the table the file is typed for
+# parquet_column_workers = 4      # 1..=16 Parquet column encoders per file (unset = min(cores, 8))
 
 [mux]
 enabled   = true                 # populate MUX from the file name (--no-mux disables)
@@ -82,6 +83,7 @@ exclude_subaddresses = []        # array of integers in [0, 31]
 | `output.parquet_compression` | string | `"zstd"` | `--parquet-compression` | L2-WRT-029 |
 | `output.parquet_row_group_rows` | int | `65536` | `--parquet-row-group-rows` | L2-WRT-029 |
 | `output.parquet_profile` | string | `"impala"` | `--parquet-profile` (and `sql --profile`) | L2-WRT-031 |
+| `output.parquet_column_workers` | int | unset (`min(cores, 8)`) | `--parquet-column-workers` | L2-WRT-029 |
 | `mux.enabled` | bool | `true` | `--no-mux` (sets `false`) | L2-WRT-020 |
 | `mux.delimiter` | string | `"."` | `--mux-delimiter` | L2-WRT-020 |
 | `mux.field` | int | `4` | `--mux-field` | L2-WRT-020 |
@@ -438,7 +440,7 @@ At the default, a decode measured 1.27x–1.49x faster than without threads (a 2
 
 **Type:** string · **Default:** `"zstd"` · **Values:** `zstd`, `snappy`, `gzip`, `none` · **CLI:** `--parquet-compression`
 
-How a Parquet output's pages are compressed (`L2-WRT-029`). The rows are the same whichever is chosen; only the file's size and the time to write it change. No effect on CSV output. Measured on the 460,575-record golden recording: `snappy` 8.2 MB, `zstd` 6.8 MB at the same speed, `gzip` 6.5 MB at about twice the time, `none` 15.7 MB. `zstd` is the default; choose `snappy` for a reader that refuses it (old Impala), since every Parquet reader reads Snappy. See [`USER-GUIDE.md`](USER-GUIDE.md#parquet-output).
+How a Parquet output's pages are compressed (`L2-WRT-029`). The rows are the same whichever is chosen; only the file's size and the time to write it change. No effect on CSV output. Measured on the 460,575-record golden recording: `snappy` 7.7 MB, `zstd` 6.1 MB at the same speed, `gzip` 6.2 MB at about twice the time, `none` 9.3 MB. `zstd` is the default; choose `snappy` for a reader that refuses it (old Impala), since every Parquet reader reads Snappy. See [`USER-GUIDE.md`](USER-GUIDE.md#parquet-output).
 
 **Validation:** exact spelling, lower case; anything else is rejected at load time (exit `5`), and on the CLI is a usage error (exit `4`). Accepted, and inert, in a build without Parquet support.
 
@@ -459,6 +461,14 @@ There is deliberately no upper limit. A value too large for the machine's memory
 The table a Parquet output is typed for (`L2-WRT-031`), one of tablekit's built-in profiles. `impala` (`cloudera-impala-hive-v1`) writes Impala and Hive types, `RT` an `INT32` annotated as a 16-bit integer, and no field IDs -- 5.13.0's only output. `iceberg` (`iceberg-lakehouse-v1`) writes every integer as a plain `INT32` or `INT64` and gives each column the Parquet field ID of its position, 1 to 46, which is how Iceberg matches a file's columns to a table's. The rows and values are the same under either; the file's footer key `aero1553.parquet_profile` names the profile. It is also the profile `aero1553 sql` describes when `--profile` is not given. No effect on CSV output.
 
 **Validation:** exact spelling, lower case; anything else is rejected at load time (exit `5`), and on the CLI is a usage error (exit `4`). Accepted, and inert, in a build without Parquet support.
+
+### `parquet_column_workers`
+
+**Type:** int · **Default:** unset (`min(cores, 8)`) · **Range:** `1`–`16` · **CLI:** `--parquet-column-workers`
+
+Threads encoding one row group's columns, per Parquet output file (`L2-WRT-029`). A Parquet decode waits on its encoder rather than on the decode, so this sets its speed: on the 460,575-record golden recording (4-CPU x86) a decode took 0.315 s with 1 worker, 0.226 s with 4 and 0.209 s with 8. Unset, it is the machine's CPU count, at most 8. **The file is byte-identical at every count.** `threads = 0` starts no threads at all, so the columns are then encoded one after another whatever this says. With `--separate-errors` each of the two files has its own workers. Memory grows a little with it, and with the row group: at the default row group, 49 MiB at peak with 1 worker, 57 MiB with 4 and 54 MiB with 8; with the whole recording in one group, 116 MiB with 1 and 145 MiB with 4. No effect on CSV output.
+
+**Validation:** TOML integer only; outside `1`–`16`, or not an integer, is rejected at load time (exit `5`), and on the CLI is a usage error (exit `4`). Accepted, and inert, in a build without Parquet support.
 
 ---
 

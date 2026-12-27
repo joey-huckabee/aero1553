@@ -16,6 +16,7 @@
 
 use std::fmt::Write as _;
 use std::io::{self, Write};
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::mpsc;
 use std::thread::{self, ScopedJoinHandle};
@@ -24,9 +25,9 @@ use tablekit::{Batch, Column, DataType, Field, TableError, Text, Values};
 use tablekit_parquet::{ParquetOptions, ParquetProfileOptions, ParquetWriter, Profile};
 
 use super::{
-    AtomicCsvFile, ParquetCompression, ParquetProfile, ParquetSettings, SplitCommit, WriteOptions,
-    WriteOutcome, commit_single_output, commit_split_outputs, error_path_for, output_fields,
-    partial_or_fail, preflight_output,
+    AtomicCsvFile, PARQUET_COLUMN_WORKERS_MAX, PARQUET_COLUMN_WORKERS_MIN, ParquetCompression,
+    ParquetProfile, ParquetSettings, SplitCommit, WriteOptions, WriteOutcome, commit_single_output,
+    commit_split_outputs, error_path_for, output_fields, partial_or_fail, preflight_output,
 };
 use crate::error::{MieError, MieResult};
 use crate::models::{Direction, MAX_DATA_WORDS, MieMessage};
@@ -362,6 +363,8 @@ struct Sink<'s, W: Write + Send> {
     options: ParquetOptions,
     /// The tablekit profile that types the columns (L2-WRT-031).
     profile: &'static Profile,
+    /// Threads encoding a row group's columns (L2-WRT-029).
+    column_workers: NonZeroUsize,
     /// Whether the writer has been opened (sent its [`Header`]).
     opened: bool,
     /// The opened header's [`Header::timestamp`].
@@ -388,6 +391,21 @@ pub(crate) fn table_profile(profile: ParquetProfile) -> &'static Profile {
     Profile::lookup(profile.id()).unwrap_or_else(Profile::builtin)
 }
 
+/// The column workers a file's encoder uses (L2-WRT-029): `settings.column_workers`, clamped
+/// to its range, when the run starts threads; one when it starts none (`--threads 0`,
+/// L2-WRT-027).
+fn column_workers(settings: &ParquetSettings, threaded: bool) -> NonZeroUsize {
+    if !threaded {
+        return NonZeroUsize::MIN;
+    }
+    NonZeroUsize::new(
+        settings
+            .column_workers
+            .clamp(PARQUET_COLUMN_WORKERS_MIN, PARQUET_COLUMN_WORKERS_MAX),
+    )
+    .unwrap_or(NonZeroUsize::MIN)
+}
+
 /// A writer for `out` that opens with `header`, typed by `profile`: field IDs in column
 /// order when the profile numbers its fields.
 fn open_writer<W: Write + Send>(
@@ -395,6 +413,7 @@ fn open_writer<W: Write + Send>(
     header: Header,
     options: &ParquetOptions,
     profile: &Profile,
+    column_workers: NonZeroUsize,
 ) -> Result<ParquetWriter<W>, TableError> {
     ParquetWriter::new_with_target(
         out,
@@ -403,6 +422,7 @@ fn open_writer<W: Write + Send>(
         profile,
         ParquetProfileOptions::default().with_metadata(header.metadata),
     )
+    .map(|writer| writer.with_column_workers(column_workers))
 }
 
 impl<'s, W: Write + Send + 's> Sink<'s, W> {
@@ -415,6 +435,7 @@ impl<'s, W: Write + Send + 's> Sink<'s, W> {
     ) -> Self {
         let options = table_options(settings);
         let profile = table_profile(settings.profile);
+        let column_workers = column_workers(settings, scope.is_some());
         let encoder = match scope {
             None => Encoder::Unopened(out),
             Some(scope) => {
@@ -427,8 +448,13 @@ impl<'s, W: Write + Send + 's> Sink<'s, W> {
                         match job {
                             Job::Open(header) => {
                                 if let Some(out) = out.take() {
-                                    writer =
-                                        Some(open_writer(out, header, &thread_options, profile)?);
+                                    writer = Some(open_writer(
+                                        out,
+                                        header,
+                                        &thread_options,
+                                        profile,
+                                        column_workers,
+                                    )?);
                                 }
                             }
                             Job::Group(batch) => {
@@ -453,6 +479,7 @@ impl<'s, W: Write + Send + 's> Sink<'s, W> {
             destination,
             options,
             profile,
+            column_workers,
             opened: false,
             timestamp: false,
         }
@@ -483,8 +510,14 @@ impl<'s, W: Write + Send + 's> Sink<'s, W> {
         self.timestamp = header.timestamp;
         match self.encoder.take() {
             Some(Encoder::Unopened(out)) => {
-                let writer = open_writer(out, header, &self.options, self.profile)
-                    .map_err(|e| table_error(&self.destination, e))?;
+                let writer = open_writer(
+                    out,
+                    header,
+                    &self.options,
+                    self.profile,
+                    self.column_workers,
+                )
+                .map_err(|e| table_error(&self.destination, e))?;
                 self.encoder = Some(Encoder::Here(Box::new(writer)));
             }
             Some(Encoder::Thread { jobs, thread }) => {
@@ -753,6 +786,25 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use tablekit::Value;
+
+    /// A threaded run's encoder uses the configured column workers, clamped to
+    /// `[1, 16]`; a run that starts no threads uses one, whatever is configured. The
+    /// default is the host's, between 1 and 8.
+    /// Requirements: L2-WRT-029, L2-WRT-027
+    #[test]
+    fn column_workers_follow_the_setting_only_when_threaded() {
+        let with = |n: usize| ParquetSettings {
+            column_workers: n,
+            ..ParquetSettings::default()
+        };
+        for (n, want) in [(1, 1), (3, 3), (16, 16), (0, 1), (99, 16)] {
+            assert_eq!(column_workers(&with(n), true).get(), want, "{n}");
+            assert_eq!(column_workers(&with(n), false).get(), 1, "{n} unthreaded");
+        }
+        let default = ParquetSettings::default().column_workers;
+        assert!((1..=8).contains(&default), "{default}");
+        assert_eq!(default, super::super::default_parquet_column_workers());
+    }
 
     /// A fresh, empty directory for one test, so what it leaves can be listed.
     fn scratch() -> PathBuf {

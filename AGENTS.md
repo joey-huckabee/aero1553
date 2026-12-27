@@ -191,7 +191,9 @@ disk to CSV:
    the same 46 columns typed, an empty CSV cell a null, gathered into row groups
    (`--parquet-row-group-rows`, default 65,536) on the calling thread and encoded by
    tablekit-parquet (`--parquet-compression`, default zstd) -- on a thread of its own per
-   file when `--threads` is above 0. It commits through the CSV's `AtomicCsvFile` and commit
+   file when `--threads` is above 0, each row group's columns shared among
+   `--parquet-column-workers` threads (default `min(cores, 8)`; the file is byte-identical
+   at every count). It commits through the CSV's `AtomicCsvFile` and commit
    helpers, so the two formats keep one set of destination rules. Its `TIME_STAMP` is not
    the CSV's text but a 64-bit integer from **`timebase.rs`** (L2-WRT-030): one of five
    kinds (a UTC timestamp, an anchored timestamp, or the recording's own count), settled

@@ -3080,6 +3080,115 @@ fn decode_format_parquet_separate_errors_writes_two_files() {
     );
 }
 
+/// `--parquet-column-workers` changes how a row group's columns are encoded, never the
+/// file: at every worker count, `--threads` 0 or 2, both codecs that differ most, both
+/// profiles, and both files of `--separate-errors`, the bytes are those of one worker on the
+/// calling thread. Row groups of three records make it many row groups. The config key
+/// sets the same count, and a bad value is a usage error (exit 4) on the CLI and a
+/// configuration error (exit 5) in the file, with nothing written.
+/// Requirements: L2-WRT-029, L2-WRT-027, L2-CLI-011, L2-CFG-010
+#[cfg(feature = "parquet")]
+#[test]
+fn parquet_column_workers_never_change_the_file() {
+    let tmp = TempDir::new();
+    let mut bytes = clean_recording(17);
+    bytes.extend(errored_record());
+    bytes.extend(clean_recording(5));
+    let input = tmp.write("rec.mie", &bytes);
+    let decode = |extra: &[&str], name: &str| {
+        let output = tmp.path().join(name);
+        let mut argv: Vec<std::ffi::OsString> = vec!["decode".into(), input.clone().into()];
+        argv.extend(["--format", "parquet", "--parquet-row-group-rows", "3"].map(Into::into));
+        argv.extend(extra.iter().map(Into::into));
+        argv.extend(["-o".into(), output.clone().into_os_string()]);
+        let errors = tmp.path().join(name.replace(".parquet", "_errors.parquet"));
+        // An earlier run's files are not this run's.
+        let _ = std::fs::remove_file(&output);
+        let _ = std::fs::remove_file(&errors);
+        let out = run(argv);
+        (
+            exit_code(&out),
+            std::fs::read(&output).unwrap_or_default(),
+            std::fs::read(&errors).unwrap_or_default(),
+        )
+    };
+    for codec in ["zstd", "none"] {
+        for profile in ["impala", "iceberg"] {
+            for split in [false, true] {
+                let mut base = vec!["--parquet-compression", codec, "--parquet-profile", profile];
+                if split {
+                    base.push("--separate-errors");
+                }
+                let reference = decode(
+                    &[
+                        &base[..],
+                        &["--threads", "0", "--parquet-column-workers", "1"],
+                    ]
+                    .concat(),
+                    "reference.parquet",
+                );
+                assert_eq!(reference.0, 0);
+                assert!(is_parquet(&reference.1));
+                assert_eq!(is_parquet(&reference.2), split, "{codec} {profile}");
+                for threads in ["0", "2"] {
+                    for workers in ["1", "2", "5", "16"] {
+                        let got = decode(
+                            &[
+                                &base[..],
+                                &["--threads", threads, "--parquet-column-workers", workers],
+                            ]
+                            .concat(),
+                            "got.parquet",
+                        );
+                        assert_eq!(
+                            got, reference,
+                            "{codec} {profile} split={split} threads={threads} workers={workers}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let (_, reference, _) = decode(&[], "default.parquet");
+    let config = tmp.write("w.toml", b"[output]\nparquet_column_workers = 3\n");
+    let output = tmp.path().join("config.parquet");
+    let out = run([
+        std::ffi::OsStr::new("--config"),
+        config.as_os_str(),
+        std::ffi::OsStr::new("decode"),
+        input.as_os_str(),
+        std::ffi::OsStr::new("--format"),
+        std::ffi::OsStr::new("parquet"),
+        std::ffi::OsStr::new("--parquet-row-group-rows"),
+        std::ffi::OsStr::new("3"),
+        std::ffi::OsStr::new("-o"),
+        output.as_os_str(),
+    ]);
+    assert_eq!(exit_code(&out), 0);
+    assert_eq!(std::fs::read(&output).unwrap(), reference);
+
+    for bad in ["0", "17", "x"] {
+        let (code, file, _) = decode(&["--parquet-column-workers", bad], "bad.parquet");
+        assert_eq!(code, 4, "{bad}");
+        assert!(file.is_empty(), "{bad} wrote a file");
+    }
+    let config = tmp.write("bad.toml", b"[output]\nparquet_column_workers = 17\n");
+    let output = tmp.path().join("bad-config.parquet");
+    let out = run([
+        std::ffi::OsStr::new("--config"),
+        config.as_os_str(),
+        std::ffi::OsStr::new("decode"),
+        input.as_os_str(),
+        std::ffi::OsStr::new("--format"),
+        std::ffi::OsStr::new("parquet"),
+        std::ffi::OsStr::new("-o"),
+        output.as_os_str(),
+    ]);
+    assert_eq!(exit_code(&out), 5);
+    assert!(!output.exists());
+}
+
 /// `--parquet-compression` and `--parquet-row-group-rows`, from the CLI and from the config
 /// file: each choice writes a whole file, compression changes the bytes, and a bad value is
 /// a usage error (exit 4) on the CLI and a configuration error (exit 5) in the file.

@@ -32,11 +32,12 @@ use crate::models::{
 use crate::order::{DEFAULT_MAX_SORT_GROUP, MAX_SORT_GROUP_MAX, MAX_SORT_GROUP_MIN};
 use crate::sync::DEFAULT_LOOKAHEAD_RECORDS;
 use crate::text::{escape_bytes, quote, trim_ascii_blank};
-#[cfg(doc)]
-use crate::writer::default_threads;
 use crate::writer::{
-    DEFAULT_PARQUET_ROW_GROUP_ROWS, ParquetCompression, ParquetProfile, THREADS_MAX, THREADS_MIN,
+    DEFAULT_PARQUET_ROW_GROUP_ROWS, PARQUET_COLUMN_WORKERS_MAX, PARQUET_COLUMN_WORKERS_MIN,
+    ParquetCompression, ParquetProfile, THREADS_MAX, THREADS_MIN,
 };
+#[cfg(doc)]
+use crate::writer::{default_parquet_column_workers, default_threads};
 
 /// L2-DEC-015 valid range for `decode.detect_records`. Values outside
 /// this range are rejected at config-load time with a clear error.
@@ -182,6 +183,12 @@ pub struct DecoderConfig {
     /// `output.parquet_profile` in TOML or `--parquet-profile` on the CLI; no effect on CSV
     /// output.
     pub parquet_profile: ParquetProfile,
+    /// L2-WRT-029: threads encoding a Parquet row group's columns, per output file. `None`
+    /// -- the default -- means [`default_parquet_column_workers`] (`min(cores, 8)`). Set via
+    /// `output.parquet_column_workers` in TOML or `--parquet-column-workers` on the CLI,
+    /// validated against `[PARQUET_COLUMN_WORKERS_MIN, PARQUET_COLUMN_WORKERS_MAX]` at load
+    /// time; unused at a `threads` count of `0`. No effect on CSV output.
+    pub parquet_column_workers: Option<usize>,
 }
 
 impl Default for DecoderConfig {
@@ -216,6 +223,7 @@ impl Default for DecoderConfig {
             parquet_compression: ParquetCompression::Zstd,
             parquet_row_group_rows: DEFAULT_PARQUET_ROW_GROUP_ROWS,
             parquet_profile: ParquetProfile::Impala,
+            parquet_column_workers: None,
         }
     }
 }
@@ -257,6 +265,7 @@ pub struct ConfigOverrides {
     pub parquet_compression: Option<ParquetCompression>,
     pub parquet_row_group_rows: Option<usize>,
     pub parquet_profile: Option<ParquetProfile>,
+    pub parquet_column_workers: Option<usize>,
 
     pub exclude_types: Vec<u8>,
     pub exclude_rts: Vec<u8>,
@@ -339,6 +348,9 @@ impl DecoderConfig {
         // `Option<usize>` too: an absent `--threads` keeps the configured count.
         if let Some(v) = ov.threads {
             self.threads = Some(v);
+        }
+        if let Some(v) = ov.parquet_column_workers {
+            self.parquet_column_workers = Some(v);
         }
         if let Some(v) = ov.collapse_window_us {
             // CLI / config-load validation already rejects negatives; the
@@ -685,6 +697,20 @@ fn apply_output_section(toml: &TomlDoc, cfg: &mut DecoderConfig) -> Result<(), C
             ))
         })?;
     }
+    // L2-WRT-029: column workers, range-checked like `threads`.
+    if let Some(n) = toml.get_int("output", "parquet_column_workers")? {
+        match usize::try_from(n) {
+            Ok(v) if (PARQUET_COLUMN_WORKERS_MIN..=PARQUET_COLUMN_WORKERS_MAX).contains(&v) => {
+                cfg.parquet_column_workers = Some(v);
+            }
+            _ => {
+                return Err(ConfigError(format!(
+                    "Invalid output.parquet_column_workers: {n}. Valid range: \
+                     [{PARQUET_COLUMN_WORKERS_MIN}, {PARQUET_COLUMN_WORKERS_MAX}]"
+                )));
+            }
+        }
+    }
     // At least 1, and no upper limit: a large group costs memory the operator chose.
     if let Some(n) = toml.get_int("output", "parquet_row_group_rows")? {
         match usize::try_from(n) {
@@ -883,6 +909,7 @@ fn is_known_shared_key(section: &str, key: &str) -> bool {
             | ("output", "parquet_compression")
             | ("output", "parquet_row_group_rows")
             | ("output", "parquet_profile")
+            | ("output", "parquet_column_workers")
             | ("mux", "enabled")
             | ("mux", "delimiter")
             | ("mux", "field")
@@ -2465,6 +2492,38 @@ exclude_types = ["UNICORN"]
             ..ConfigOverrides::default()
         });
         assert_eq!(replaced.threads, Some(0));
+    }
+
+    /// `output.parquet_column_workers` takes `[1, 16]`; anything else is refused naming the
+    /// key, and unset means the host's default. A CLI override replaces it; an absent one
+    /// keeps it.
+    /// Requirements: L2-WRT-029, L2-CFG-010
+    #[test]
+    fn parquet_column_workers_load_in_range_and_override() {
+        for n in [PARQUET_COLUMN_WORKERS_MIN, 4, PARQUET_COLUMN_WORKERS_MAX] {
+            let cfg =
+                parse_into_config(&format!("[output]\nparquet_column_workers = {n}\n")).unwrap();
+            assert_eq!(cfg.parquet_column_workers, Some(n));
+        }
+        assert!(is_known_shared_key("output", "parquet_column_workers"));
+        assert_eq!(DecoderConfig::default().parquet_column_workers, None);
+        for bad in ["0", "17", "-1", "true", "\"2\"", "1.5"] {
+            let err = parse_into_config(&format!("[output]\nparquet_column_workers = {bad}\n"))
+                .unwrap_err();
+            assert!(
+                err.0.contains("parquet_column_workers"),
+                "{bad}: got {:?}",
+                err.0
+            );
+        }
+        let cfg = parse_into_config("[output]\nparquet_column_workers = 3\n").unwrap();
+        let kept = cfg.clone().with_overrides(ConfigOverrides::default());
+        assert_eq!(kept.parquet_column_workers, Some(3));
+        let replaced = cfg.with_overrides(ConfigOverrides {
+            parquet_column_workers: Some(8),
+            ..ConfigOverrides::default()
+        });
+        assert_eq!(replaced.parquet_column_workers, Some(8));
     }
 
     /// A `[merge]` section in a config file must drive the collapse settings,

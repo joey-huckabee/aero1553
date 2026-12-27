@@ -86,6 +86,7 @@ CASES: list[tuple[str, list[str]]] = [
     ("format-bad", ["decode", "{IN}", "--format", "json"]),
     ("parquet-compression-bad", ["decode", "{IN}", "--parquet-compression", "lz4"]),
     ("parquet-row-group-rows-zero", ["decode", "{IN}", "--parquet-row-group-rows", "0"]),
+    ("parquet-column-workers-over", ["decode", "{IN}", "--parquet-column-workers", "17"]),
     ("mux-delimiter-empty", ["decode", "{IN}", "--mux-delimiter="]),
     ("mux-field-text", ["decode", "{IN}", "--mux-field", "x"]),
     ("collapse-window-negative", ["decode", "{IN}", "--collapse-window-us", "-5"]),

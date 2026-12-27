@@ -295,11 +295,11 @@ format = "csv"
 # ──────────────────────────────────────────────────────────────────────────
 # Parquet compression (L2-WRT-029). Parquet output only; no effect on CSV.
 #
-#   zstd    -- the default: about a sixth smaller than snappy and no slower
+#   zstd    -- the default: about a fifth smaller than snappy and no slower
 #              to write; read by current Impala, Hive, Spark, pandas, DuckDB.
 #   snappy  -- every Parquet reader reads it, old Impala too: choose it for
 #              a reader that refuses zstd.
-#   gzip    -- slightly smaller than zstd, about twice as slow to write.
+#   gzip    -- about the size of zstd, and about twice as slow to write.
 #   none    -- uncompressed, about twice snappy's size.
 #
 # Overridden by --parquet-compression.
@@ -340,6 +340,26 @@ parquet_row_group_rows = 65536
 # Default: "impala"
 # ──────────────────────────────────────────────────────────────────────────
 parquet_profile = "impala"
+
+# ──────────────────────────────────────────────────────────────────────────
+# Parquet column encoders, per output file (L2-WRT-029). Parquet output only.
+#
+# A Parquet decode waits on its encoder, which encodes each row group's 46
+# columns; this many threads share them. The file is byte-identical at
+# every value, so this only changes speed (4 workers: 28% faster than 1 on
+# 4 CPUs; 8 workers: 33%).
+#
+#   unset    -- the default: the CPU count, at most 8.
+#   1        -- encode the columns one after another.
+#   16       -- the maximum.
+#
+# threads = 0 starts no threads at all, so this is then unused.
+#
+# Overridden by --parquet-column-workers.
+#
+# Default: unset (min(cores, 8))
+# ──────────────────────────────────────────────────────────────────────────
+# parquet_column_workers = 4
 
 # ──────────────────────────────────────────────────────────────────────────
 # Overwrite protection.

@@ -19,6 +19,30 @@ shared behavior) holds at any compatible version pair. See
 
 ## [Unreleased]
 
+### Added
+
+- **`--parquet-column-workers N`: Parquet's columns encoded in parallel**
+  (`L2-WRT-029`, `[output] parquet_column_workers`, 1 to 16, default the CPU
+  count, at most 8). A Parquet decode waits on its encoder, which encoded a row
+  group's 46 columns one after another; tablekit's column workers (tablekit
+  0.10.0) now share them, per output file. On the golden recording (4-CPU x86,
+  default `--threads`) a decode took 0.315 s with one worker, 0.226 s with four
+  (this machine's new default, -28%) and 0.209 s with eight (-33%), against
+  0.131 s for the CSV. Every codec gains the same (zstd 0.315 s to 0.212 s,
+  gzip 0.602 s to 0.410 s, medians of 9). Peak memory grows a little: 49 MiB to
+  57 MiB at the default row group, 116 MiB to 145 MiB with the whole recording
+  in one group. **The file is byte for byte the same at every count**, `--threads` 0 or not, and `--threads 0`
+  still starts no threads at all. It is a setting of its own rather than
+  `--threads`, whose CSV default of 2 measured only 9% faster here.
+  - **Rust API:** `ParquetSettings` gains `column_workers` (default
+    `default_parquet_column_workers()`) and `DecoderConfig` /
+    `ConfigOverrides` gain `parquet_column_workers`, so code that builds these
+    structs field by field needs the new field.
+  - **Python:** `DecoderConfig.parquet_column_workers` (`None` is the default).
+  - **Performance suite:** a `rust.decode_parquet` case, and a
+    `decode-parquet` case in the baseline against the previous release, so a
+    Parquet slowdown is now measured; nothing timed Parquet before.
+
 ### Documentation
 
 - **`docs/ROADMAP.md` brought up to date after 5.14.1**: the CLI's 5.13.0 cost

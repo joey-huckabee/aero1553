@@ -1338,6 +1338,35 @@ class TestParquetKeys:
         assert (new.parquet_compression, new.parquet_row_group_rows) == ("zstd", 10**7)
 
 
+class TestParquetColumnWorkersKey:
+    """`[output] parquet_column_workers` (L2-WRT-029): the Rust loader's value, surfaced
+    on the Python config."""
+
+    @pytest.mark.requirement("L2-WRT-029")
+    def test_unset_is_none_and_the_range_loads(self, tmp_path: Path) -> None:
+        cfg_file = tmp_path / "c.toml"
+        cfg_file.write_text("[output]\nno_clobber = true\n")
+        assert load_config(cfg_file).parquet_column_workers is None
+        assert DecoderConfig().parquet_column_workers is None
+        for value in (1, 4, 16):
+            cfg_file.write_text(f"[output]\nparquet_column_workers = {value}\n")
+            assert load_config(cfg_file).parquet_column_workers == value
+
+    @pytest.mark.requirement("L2-WRT-029", "L2-CFG-010")
+    @pytest.mark.parametrize("bad", ["0", "17", "-1", '"4"', "1.5", "true"])
+    def test_rejects_bad_values(self, tmp_path: Path, bad: str) -> None:
+        cfg_file = tmp_path / "c.toml"
+        cfg_file.write_text(f"[output]\nparquet_column_workers = {bad}\n")
+        with pytest.raises(ValueError, match="parquet_column_workers"):
+            load_config(cfg_file)
+
+    @pytest.mark.requirement("L2-WRT-029")
+    def test_override_replaces_and_absent_override_keeps(self) -> None:
+        cfg = DecoderConfig(parquet_column_workers=3)
+        assert cfg.with_overrides(parquet_column_workers=None).parquet_column_workers == 3
+        assert cfg.with_overrides(parquet_column_workers=8).parquet_column_workers == 8
+
+
 class TestParquetProfileKey:
     """`[output] parquet_profile` (L2-WRT-031): the Rust loader's value, surfaced on the
     Python config."""

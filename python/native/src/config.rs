@@ -107,6 +107,7 @@ pub fn load_config(py: Python<'_>, path: PathBuf) -> PyResult<Bound<'_, PyDict>>
     d.set_item("parquet_compression", c.parquet_compression.as_str())?;
     d.set_item("parquet_row_group_rows", c.parquet_row_group_rows)?;
     d.set_item("parquet_profile", c.parquet_profile.as_str())?;
+    d.set_item("parquet_column_workers", c.parquet_column_workers)?;
     Ok(d)
 }
 
