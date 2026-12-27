@@ -153,6 +153,11 @@ CI runs it (`.github/workflows/perf-baseline.yml`) on release pull requests
 Monday against `main`, with the latest `v*` tag as the baseline. The weekly run
 places a slowdown near the commit that caused it instead of at the next release.
 
+Each case first requires both binaries to give the same exit code, stdout,
+stderr and output files. A Parquet file is compared with its `aero1553.version`
+footer value blanked: two releases write different versions there, and nothing
+else in the file may differ.
+
 One case, `decode-stdin`, compares the candidate with itself: the large
 recording decoded from standard input (`decode -`) against the same file by
 path, with identical output required first. The previous release cannot read

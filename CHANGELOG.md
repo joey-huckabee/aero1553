@@ -48,7 +48,11 @@ output is unchanged.
   - **Python:** `DecoderConfig.parquet_column_workers` (`None` is the default).
   - **Performance suite:** a `rust.decode_parquet` case, and a
     `decode-parquet` case in the baseline against the previous release, so a
-    Parquet slowdown is now measured; nothing timed Parquet before.
+    Parquet slowdown is now measured; nothing timed Parquet before. The
+    baseline compares the two releases' Parquet files with the footer's
+    `aero1553.version` value blanked, the one thing two releases must write
+    differently. Against 5.14.1 the case is byte for byte identical and runs
+    in 0.69 of the time.
 
 ### Documentation
 

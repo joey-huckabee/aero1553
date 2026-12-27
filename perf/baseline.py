@@ -26,7 +26,10 @@ slower since the release, which the ``decode`` case answers.
 
 Each case first runs both binaries once and requires identical exit code,
 stdout, stderr and output files: timing two programs that give different
-answers measures nothing. Then the two run in shuffled order, round by round,
+answers measures nothing. A Parquet file is compared with its
+``aero1553.version`` footer value taken out (``parquet_digest``): the two
+binaries are different releases, and that value is the one byte range of the
+file that must differ. Then the two run in shuffled order, round by round,
 and the case's figure is the median of the per-round ratios candidate/baseline
 -- pairing each candidate run with the baseline run beside it cancels the
 runner drifting during the job. A case fails when that median exceeds
@@ -125,6 +128,34 @@ def digest_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def parquet_digest(path: Path, version: str) -> str:
+    """SHA-256 of a Parquet file with the writer's version taken out.
+
+    Every Parquet file names its writer's version in its footer (the
+    ``aero1553.version`` key, L2-WRT-030), so two releases never write the
+    same bytes. The value is a Thrift string -- a one-byte length, then the
+    text -- and the footer's length sits in the four bytes before the closing
+    ``PAR1``; both are blanked, so versions of different lengths compare too.
+    Anything else that differs still differs. The version must appear exactly
+    once, or the file is reported as is (and then differs).
+    """
+    data = path.read_bytes()
+    value = version.encode("ascii")
+    key = bytes([len(value)]) + value
+    if len(value) >= 128 or data.count(key) != 1 or data[-4:] != b"PAR1":
+        return hashlib.sha256(data).hexdigest()
+    data = data.replace(key, b"\x00")
+    return hashlib.sha256(data[:-8] + bytes(4) + data[-4:]).hexdigest()
+
+
+def version_of(binary: Path) -> str:
+    """The version ``binary --version`` prints (``aero1553 X.Y.Z``)."""
+    text = subprocess.run(
+        [str(binary), "--version"], capture_output=True, text=True, check=True
+    ).stdout
+    return text.split()[-1]
+
+
 def _stdin(path: Path | None) -> Any:
     return path.open("rb") if path else Path(os.devnull).open("rb")
 
@@ -144,7 +175,13 @@ def outcome(binary: Path, args: list[str], out: Path, stdin: Path | None) -> tup
         code = proc.wait()
         err.seek(0)
         stderr = hashlib.sha256(err.read()).hexdigest()
-    files = tuple(sorted((p.name, digest_file(p)) for p in out.iterdir()))
+    version = version_of(binary)
+    files = tuple(
+        sorted(
+            (p.name, parquet_digest(p, version) if p.suffix == ".parquet" else digest_file(p))
+            for p in out.iterdir()
+        )
+    )
     return code, h.hexdigest(), stderr, files
 
 
