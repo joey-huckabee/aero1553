@@ -276,8 +276,8 @@ bug on long Windows paths and changed no decode code. 5.7.0 cut the decoding
 thread's instructions per record by 11% (decode 0.911 of 5.6.1's time on arm64,
 within noise on the x86 CI runners). 5.13.0's typed `TIME_STAMP` added two
 stages to every CLI decode that only Parquet and a calendar CSV read (+4.6%
-instructions on the calling thread); the CLI now leaves them out of every
-other decode. Beyond that, in the order they are expected to pay:
+instructions on the calling thread); since 5.14.1 the CLI leaves them out of
+every other decode. Beyond that, in the order they are expected to pay:
 
 - **Profile the calling thread again.** Measure before choosing the next
   target; `perf/profile.py` (5.6.0) reports user and system CPU per thread
@@ -333,9 +333,13 @@ other decode. Beyond that, in the order they are expected to pay:
 - **Measure small speed-ups on x86.** The CI runners' rounds spread +-25%
   (5.6.1 to the decoding-thread work: a 21-round baseline's control, with no
   Rust change, read 0.970), so `perf/baseline.py` there can only catch the
-  15% regressions it was calibrated for, not confirm a 5-10% gain. A quiet
-  x86 host -- WSL on the maintainer's machine, as for 5.0.0 to 5.5.0 -- or
-  far more rounds would be needed.
+  15% regressions it was calibrated for, not confirm a 5-10% gain. Instruction
+  counts do resolve one on x86: `perf stat -e instructions:u` repeats to about
+  0.1% on a Linux x86 cloud sandbox (Aero1553's own counters are user-space, so
+  `perf_event_paranoid=2` allows them), which is how 5.14.1 priced its 3.6%
+  CLI fix. Instructions are not time, though: a gain in time still needs a quiet
+  x86 host -- WSL on the maintainer's machine, as for 5.0.0 to 5.5.0 -- or far
+  more rounds.
 - **Gates that differ by runner, not within one.** Since 5.6.0 each gate is
   the median of interleaved rounds, which cancels a runner slowing down during
   the job. It cannot cancel a runner whose machine type shifts the ratio
@@ -345,9 +349,14 @@ other decode. Beyond that, in the order they are expected to pay:
   so not noise within the run) against limits of 1.15 and 3.0; a re-run read
   1.033 and 2.669, as usual, and the change touched neither timed path. The
   numeric gate has since been recalibrated to 3.5 and reports name the CPU
-  model (`perf/README.md`, "Gate calibration"). To do: if one machine type
-  keeps failing a gate, calibrate that gate per type rather than widen it for
-  every runner.
+  model (`perf/README.md`, "Gate calibration"). Since 5.14.1 a gate over its
+  limit is timed for 21 more rounds and judged on all 28, and a self-test
+  proves that cannot hide a regression (`perf-selftest.yml`). That forgives
+  noise, not a machine type: on #251 an AMD EPYC 7763 runner put the Python CLI
+  gate at 1.276 over all 28 rounds, partly the CLI's own 5.13.0 cost that 5.14.1
+  removed. To do: if one machine type keeps failing a gate after confirmation,
+  profile on it (`perf/profile.py`), then calibrate that gate per type rather
+  than widen it for every runner.
 - **Multi-gigabyte benchmark cases.** Release pull requests and a weekly run
   against `main` time the candidate against the previous release on 256 MiB
   generated recordings (`perf/baseline.py`, 15% margin from A/A runs). The
@@ -373,7 +382,9 @@ other decode. Beyond that, in the order they are expected to pay:
   (`delta.rs`).
 - **Sequential-read hints** (`posix_fadvise(SEQUENTIAL)` on Linux). Probably
   small -- cold-cache reads already matched the memory map -- and it needs a few
-  lines of `unsafe` FFI in a crate that has none. Recorded, not recommended.
+  lines of `unsafe` FFI; since 5.14.1 the crate's only `unsafe` is the Windows
+  `--no-clobber` rename, in a file of its own (`L3-RS-017`), and the crate
+  denies it everywhere else. Recorded, not recommended.
 
 None changes CSV output, so all are guarded by the byte-exact conformance
 oracle.
