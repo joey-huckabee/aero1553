@@ -19,6 +19,15 @@ shared behavior) holds at any compatible version pair. See
 
 ## [Unreleased]
 
+### Documentation
+
+- **`docs/ROADMAP.md` brought up to date after 5.14.1**: the CLI's 5.13.0 cost
+  is removed; instruction counts (`perf stat`) can price a small change on x86,
+  though not its time; performance gates confirm a failure before failing, and
+  a machine type that still fails after confirmation is profiled before a gate
+  is recalibrated; the crate's one `unsafe` file is the Windows `--no-clobber`
+  rename.
+
 ## [5.14.1] — 2026-12-27
 
 Fixes. `--no-clobber` can no longer destroy another process's file: Windows commits with
