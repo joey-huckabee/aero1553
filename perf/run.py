@@ -62,7 +62,13 @@ from cases import CASES as PY_CASES  # noqa: E402
 from cases import NEEDS  # noqa: E402
 from machine import cpu_model  # noqa: E402
 
-RUST_CASES = ("rust.iterate", "rust.filter_order", "rust.decode_csv", "rust.merge_csv")
+RUST_CASES = (
+    "rust.iterate",
+    "rust.filter_order",
+    "rust.decode_csv",
+    "rust.decode_parquet",
+    "rust.merge_csv",
+)
 IMPORTS = ("aero1553", "numpy", "pandas")
 
 
@@ -336,12 +342,13 @@ def main() -> int:
     for case in RUST_CASES:
         name = case.split(".", 1)[1]
         cmd = [str(harness), "--case", name, "--input", str(a)]
-        out = scratch / f"{name}.csv"
+        out = scratch / (f"{name}.parquet" if name == "decode_parquet" else f"{name}.csv")
+        writes = name in ("decode_csv", "decode_parquet", "merge_csv")
         if name == "merge_csv":
             cmd += ["--input", str(b)]
-        if name in ("decode_csv", "merge_csv"):
+        if writes:
             cmd += ["--output", str(out)]
-        once[case] = json_once(cmd, out if name in ("decode_csv", "merge_csv") else None)
+        once[case] = json_once(cmd, out if writes else None)
         res = run_json([*cmd, "--repeat", str(args.repeat)])
         results[case] = {
             "runs": [{"run": t} for t in res["runs"]],
@@ -352,6 +359,11 @@ def main() -> int:
             check_csv(case, out, pins["recordings"][a_name]["csv_sha256"])
         if name == "merge_csv":
             check_csv(case, out, pins["merges"][f"{a_name}+{b_name}"]["csv_sha256"])
+        if name == "decode_parquet":
+            # No pinned hash: the file names the tablekit version that wrote it. Its
+            # cells are checked against the CSV by python/tests/test_parquet.py; here
+            # the row count is, below.
+            out.unlink(missing_ok=True)
 
     # Both CLIs as whole processes: what an operator waits for -- reading the
     # recording from its path, and from standard input as `decode -`
@@ -406,6 +418,7 @@ def main() -> int:
     pinned_a = pins["recordings"][a_name]
     check("rust.iterate", rows=pinned_a["rows"], rt_sum=pinned_a["rt_sum"])
     check("rust.decode_csv", rows=pinned_a["rows"])
+    check("rust.decode_parquet", rows=pinned_a["rows"])
     check("rust.merge_csv", rows=pins["merges"][f"{a_name}+{b_name}"]["rows"])
     for case in (
         "py.iterate",

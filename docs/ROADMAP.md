@@ -57,16 +57,11 @@ read.
 
 Parquet output came from `tablekit-parquet` 0.8.0 (tablekit 0.8.1) in 5.12.0. Since then
 tablekit has shipped what this section asked of it, and aero1553 vendors tablekit 0.12.1
-with its Parquet output byte for byte unchanged. Two of the new capabilities are not used
-yet:
+with its Parquet output byte for byte unchanged. Its column workers (tablekit 0.10.0) encode
+each row group's columns on `--parquet-column-workers` threads (see `CHANGELOG.md`). One new
+capability is not used yet:
 
-1. **Column workers** (tablekit 0.10.0, `ParquetWriter::with_column_workers`): encode a
-   row group's columns on several threads. aero1553 encodes each file on one thread
-   beside the decode (`--threads` above 0). With tablekit 0.12.0, writing Parquet takes
-   about 1.3x the CSV decode on the golden `a-large` recording (0.334 s against 0.251 s,
-   medians of 9, 4-CPU x86; 0.357 s with tablekit 0.9.0), so this is the next speed step;
-   it needs a plan for how it shares `--threads`.
-2. **Row groups by size** (tablekit 0.12.0, `RowGroupSizer`): cut a row group at an
+1. **Row groups by size** (tablekit 0.12.0, `RowGroupSizer`): cut a row group at an
    uncompressed-byte estimate rather than at `--parquet-row-group-rows`. It needs a plan
    for the flag, its default and how it combines with the row cap.
 

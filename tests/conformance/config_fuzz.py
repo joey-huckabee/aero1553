@@ -73,6 +73,7 @@ _KEYS = [
     "parquet_compression",
     "parquet_row_group_rows",
     "parquet_profile",
+    "parquet_column_workers",
     "max_collapse_survivors",
     "collapse_window_us",
     "delta_scope",

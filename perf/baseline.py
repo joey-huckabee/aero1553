@@ -13,9 +13,10 @@ binary (CI builds the latest release tag) and the candidate, on the same
 runner, on inputs big enough that start-up does not hide the decode.
 
 The inputs are tiled from the golden recording ``a-large`` by
-``rust/examples/synth_large.rs``: one large recording, the same with junk
-every 5000 records (sync loss and recovery throughout, decoded with
-``--separate-errors``), and eight smaller ones merged.
+``rust/examples/synth_large.rs``: one large recording, decoded to CSV and to
+Parquet (``decode-parquet``), the same with junk every 5000 records (sync loss
+and recovery throughout, decoded with ``--separate-errors``), and eight smaller
+ones merged.
 
 One case compares the candidate with itself: ``decode-stdin`` decodes the
 large recording from standard input (``decode -``, L2-CLI-023) against the same
@@ -102,6 +103,7 @@ def inputs(tool: Path, data: Path, mib: int) -> dict[str, dict[str, Side]]:
         "decode": ["decode", str(big)],
         "merge": ["decode", *merged],
         "corrupt-split": ["decode", str(corrupt), "--separate-errors", "-o", "{out}/c.csv"],
+        "decode-parquet": ["decode", str(big), "--format", "parquet", "-o", "{out}/p.parquet"],
     }
     cases = {
         name: {"base": ("base", a, None), "cand": ("cand", a, None)} for name, a in plain.items()

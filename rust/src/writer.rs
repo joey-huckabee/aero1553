@@ -147,6 +147,30 @@ impl ParquetProfile {
 /// same speed, with a peak of 28 MiB against 46 MiB (57 against 91 with the encoding thread).
 pub const DEFAULT_PARQUET_ROW_GROUP_ROWS: usize = 65_536;
 
+/// L2-WRT-029 valid range for `output.parquet_column_workers` /
+/// `--parquet-column-workers`: threads encoding one row group's columns, per output file.
+/// `1` encodes them one after another on the file's encoding thread. A file has 46 columns,
+/// and one worker per column cost 96 MiB at peak against 54 MiB for eight, so the ceiling is a
+/// guard against a typo, not a tuning limit.
+pub const PARQUET_COLUMN_WORKERS_MIN: usize = 1;
+pub const PARQUET_COLUMN_WORKERS_MAX: usize = 16;
+
+/// The most column workers the default starts. On the golden `a-large` recording (4-CPU
+/// x86, `--threads` 2), a Parquet decode took 0.315 s with one worker, 0.226 s with four,
+/// 0.209 s with eight and 0.221 s with sixteen. tablekit encodes the columns in windows of
+/// the worker count and waits for each window's slowest column, which is why eight beat
+/// four on four CPUs.
+const DEFAULT_PARQUET_COLUMN_WORKERS_CAP: usize = 8;
+
+/// The column workers a Parquet output starts when none is configured (L2-WRT-029):
+/// `min(cores, 8)`, so a single-core machine encodes the columns one after another.
+#[must_use]
+pub fn default_parquet_column_workers() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(DEFAULT_PARQUET_COLUMN_WORKERS_CAP)
+}
+
 /// The settings a Parquet output takes beyond [`WriteOptions`] (L2-WRT-029).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParquetSettings {
@@ -159,6 +183,11 @@ pub struct ParquetSettings {
     pub time: crate::timebase::TimeSettings,
     /// The table the file is typed for (L2-WRT-031).
     pub profile: ParquetProfile,
+    /// Threads encoding one row group's columns, per output file (L2-WRT-029): from
+    /// [`PARQUET_COLUMN_WORKERS_MIN`] to [`PARQUET_COLUMN_WORKERS_MAX`], a value outside it
+    /// clamped. Unused at a thread count of `0`, which starts no threads. The file is the
+    /// same at every count.
+    pub column_workers: usize,
 }
 
 impl Default for ParquetSettings {
@@ -168,6 +197,7 @@ impl Default for ParquetSettings {
             row_group_rows: DEFAULT_PARQUET_ROW_GROUP_ROWS,
             time: crate::timebase::TimeSettings::default(),
             profile: ParquetProfile::default(),
+            column_workers: default_parquet_column_workers(),
         }
     }
 }
